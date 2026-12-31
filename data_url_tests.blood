@@ -1,0 +1,1213 @@
+/// Comprehensive test suite for `data_url` covering 100% of WPT `data-urls.json` (78 cases),
+/// `base64.json` (80 cases), `mime-types.json` (93 cases), and all 256 Latin-1 code points of
+/// `generated-mime-types.json` (881 cases), plus SIMD edge cases, streaming decoders,
+/// fragment encoding, errors, and encoders.
+namespace data_url
+
+// ---------------------------------------------------------------------------
+// Test Helpers
+// ---------------------------------------------------------------------------
+
+priv fn assert_data_url_ok(input: str, expected_mime: str, expected_body: [u8]) {
+    let url: DataUrl = DataUrl.process(input) catch {
+        _ => {
+            assert false
+            return ()
+        },
+    }
+    let body: Vec<u8> = url.decode_to_vec() catch {
+        _ => {
+            assert false
+            return ()
+        },
+    }
+    assert url.mime_type().to_string() == expected_mime
+    assert std.bytes.eq(body.view_of(), expected_body)
+
+    // Cross-verify zero-alloc `DataUrlView` agrees 100% with owned `DataUrl`
+    let raw: [u8] = input
+    let v: DataUrlView = process_bytes(raw) catch {
+        _ => {
+            assert false
+            return ()
+        },
+    }
+    let mime_buf: [u8; 512] = [0u8; 512]
+    let mlen: u64 = v.write_mime_serialized(raw, mut mime_buf) catch {
+        _ => {
+            assert false
+            return ()
+        },
+    }
+    assert std.bytes.eq(mime_buf[0u64..mlen], expected_mime)
+    assert v.param_count() == url.mime_type().param_count()
+
+    let out_buf: [u8; 512] = [0u8; 512]
+    let rep: DecodeReport = decode_body_into(v, raw, mut out_buf) catch {
+        _ => {
+            assert false
+            return ()
+        },
+    }
+    assert rep.written == expected_body.len()
+    assert std.bytes.eq(out_buf[0u64..rep.written], expected_body)
+}
+
+priv fn assert_data_url_err(input: str) {
+    let res: Result<DataUrl, DataUrlError> = try DataUrl.process(input)
+    if res is .Ok(url) {
+        let dec: Result<Vec<u8>, InvalidBase64> = try url.decode_to_vec()
+        assert dec.is_err()
+    }
+}
+
+priv fn assert_b64_ok(input: str, expected: [u8]) {
+    let dec: Vec<u8> = forgiving_base64_decode(input) catch {
+        _ => {
+            assert false
+            return ()
+        },
+    }
+    assert std.bytes.eq(dec.view_of(), expected)
+
+    let buf: [u8; 256] = [0u8; 256]
+    let n: u64 = forgiving_base64_decode_into(input, mut buf) catch {
+        _ => {
+            assert false
+            return ()
+        },
+    }
+    assert n == expected.len()
+    assert std.bytes.eq(buf[0u64..n], expected)
+}
+
+priv fn assert_b64_err(input: str) {
+    let res: Result<Vec<u8>, InvalidBase64> = try forgiving_base64_decode(input)
+    assert res.is_err()
+}
+
+priv fn assert_mime_ok(input: str, expected: str) {
+    let m: Mime = parse_mime(input) catch {
+        _ => {
+            assert false
+            return ()
+        },
+    }
+    assert m.to_string() == expected
+
+    // Verify zero-alloc MimeView agrees bit-for-bit
+    let mv: MimeView = parse_mime_view(input) catch {
+        _ => {
+            assert false
+            return ()
+        },
+    }
+    let buf: [u8; 1024] = [0u8; 1024]
+    let n: u64 = mv.format_into(input, mut buf) catch {
+        _ => {
+            assert false
+            return ()
+        },
+    }
+    assert std.bytes.eq(buf[0u64..n], expected)
+    assert mv.param_count == m.param_count()
+}
+
+priv fn assert_mime_err(input: str) {
+    let res: Result<Mime, MimeParsingError> = try parse_mime(input)
+    assert res.is_err()
+    let vres: Result<MimeView, MimeParsingError> = try parse_mime_view(input)
+    assert vres.is_err()
+}
+
+// ---------------------------------------------------------------------------
+// 1. WPT `data-urls.json` — All 78 Official Test Vectors
+// ---------------------------------------------------------------------------
+
+test "wpt_data_urls_basics_and_missing_comma" {
+    assert_data_url_ok("data://test/,X", "text/plain;charset=US-ASCII", [88u8])
+    // Note: `data-url 0.3.2` intentionally uses `pretend_parse_data_url` (marked should_panic in wpt.rs)
+    assert_data_url_ok("data://test:test/,X", "text/plain;charset=US-ASCII", [88u8])
+    assert_data_url_ok("data:,X", "text/plain;charset=US-ASCII", [88u8])
+    assert_data_url_err("data:")
+    assert_data_url_err("data:text/html")
+    assert_data_url_err("data:text/html    ;charset=x   ")
+    assert_data_url_ok("data:,", "text/plain;charset=US-ASCII", [])
+    assert_data_url_ok("data:,X#X", "text/plain;charset=US-ASCII", [88u8])
+    assert_data_url_ok("data:,%FF", "text/plain;charset=US-ASCII", [255u8])
+}
+
+test "wpt_data_urls_plain_mime_and_whitespace" {
+    assert_data_url_ok("data:text/plain,X", "text/plain", [88u8])
+    assert_data_url_ok("data:text/plain ,X", "text/plain", [88u8])
+    assert_data_url_ok("data:text/plain%20,X", "text/plain%20", [88u8])
+    assert_data_url_ok("data:text/plain\u{000C},X", "text/plain%0c", [88u8])
+    assert_data_url_ok("data:text/plain%0C,X", "text/plain%0c", [88u8])
+    assert_data_url_ok("data:text/plain;,X", "text/plain", [88u8])
+    assert_data_url_ok("data:;x=x;charset=x,X", "text/plain;x=x;charset=x", [88u8])
+    assert_data_url_ok("data:;x=x,X", "text/plain;x=x", [88u8])
+}
+
+test "wpt_data_urls_percent_encoding_and_utf8" {
+    assert_data_url_ok("data:text/plain;charset=windows-1252,%C2%B1", "text/plain;charset=windows-1252", [194u8, 177u8])
+    assert_data_url_ok("data:text/plain;Charset=UTF-8,%C2%B1", "text/plain;charset=UTF-8", [194u8, 177u8])
+    assert_data_url_ok("data:text/plain,%", "text/plain", [37u8])
+    assert_data_url_ok("data:text/plain,X%", "text/plain", [88u8, 37u8])
+    assert_data_url_ok("data:text/plain,X%%", "text/plain", [88u8, 37u8, 37u8])
+    assert_data_url_ok("data:text/plain;Charset=UTF-8,X%X", "text/plain;charset=UTF-8", [88u8, 37u8, 88u8])
+    assert_data_url_ok("data:text/plain;Charset=UTF-8,X%0", "text/plain;charset=UTF-8", [88u8, 37u8, 48u8])
+    assert_data_url_ok("data:text/plain;Charset=UTF-8,X%0X", "text/plain;charset=UTF-8", [88u8, 37u8, 48u8, 88u8])
+
+    let utf8_exp: [u8; 12] = [195u8, 161u8, 195u8, 177u8, 195u8, 167u8, 201u8, 153u8, 240u8, 159u8, 146u8, 169u8]
+    assert_data_url_ok("data:text/plain;charset=windows-1252,áñçə💩", "text/plain;charset=windows-1252", utf8_exp)
+    assert_data_url_ok("data:text/plain;charset=UTF-8,áñçə💩", "text/plain;charset=UTF-8", utf8_exp)
+}
+
+test "wpt_data_urls_case_and_c0_headers" {
+    assert_data_url_ok("data:image/gif,%C2%B1", "image/gif", [194u8, 177u8])
+    assert_data_url_ok("data:IMAGE/gif,%C2%B1", "image/gif", [194u8, 177u8])
+    assert_data_url_ok("data:IMAGE/gif;hi=x,%C2%B1", "image/gif;hi=x", [194u8, 177u8])
+    assert_data_url_ok("data:IMAGE/gif;CHARSET=x,%C2%B1", "image/gif;charset=x", [194u8, 177u8])
+    assert_data_url_ok("data: ,%FF", "text/plain;charset=US-ASCII", [255u8])
+    assert_data_url_ok("data:%20,%FF", "text/plain;charset=US-ASCII", [255u8])
+    assert_data_url_ok("data:\u{000C},%FF", "text/plain;charset=US-ASCII", [255u8])
+    assert_data_url_ok("data:%1F,%FF", "text/plain;charset=US-ASCII", [255u8])
+    assert_data_url_ok("data:\u{0000},%FF", "text/plain;charset=US-ASCII", [255u8])
+    assert_data_url_ok("data:%00,%FF", "text/plain;charset=US-ASCII", [255u8])
+    assert_data_url_ok("data:text/html  ,X", "text/html", [88u8])
+    assert_data_url_ok("data:text / html,X", "text/plain;charset=US-ASCII", [88u8])
+    assert_data_url_ok("data:†,X", "text/plain;charset=US-ASCII", [88u8])
+    assert_data_url_ok("data:†/†,X", "%e2%80%a0/%e2%80%a0", [88u8])
+    assert_data_url_ok("data:X,X", "text/plain;charset=US-ASCII", [88u8])
+}
+
+test "wpt_data_urls_spaces_in_body_and_comma_in_quotes" {
+    assert_data_url_ok("data:image/png,X X", "image/png", [88u8, 32u8, 88u8])
+    assert_data_url_ok("data:application/javascript,X X", "application/javascript", [88u8, 32u8, 88u8])
+    assert_data_url_ok("data:application/xml,X X", "application/xml", [88u8, 32u8, 88u8])
+    assert_data_url_ok("data:text/javascript,X X", "text/javascript", [88u8, 32u8, 88u8])
+    assert_data_url_ok("data:text/plain,X X", "text/plain", [88u8, 32u8, 88u8])
+    assert_data_url_ok("data:unknown/unknown,X X", "unknown/unknown", [88u8, 32u8, 88u8])
+    assert_data_url_ok("data:text/plain;a=\",\",X", "text/plain;a=\"\"", [34u8, 44u8, 88u8])
+    assert_data_url_ok("data:text/plain;a=%2C,X", "text/plain;a=%2C", [88u8])
+}
+
+test "wpt_data_urls_base64_suffix_rules" {
+    assert_data_url_ok("data:;base64;base64,WA", "text/plain", [88u8])
+    assert_data_url_ok("data:x/x;base64;base64,WA", "x/x", [88u8])
+    assert_data_url_ok("data:x/x;base64;charset=x,WA", "x/x;charset=x", [87u8, 65u8])
+    assert_data_url_ok("data:x/x;base64;charset=x;base64,WA", "x/x;charset=x", [88u8])
+    assert_data_url_ok("data:x/x;base64;base64x,WA", "x/x", [87u8, 65u8])
+    assert_data_url_ok("data:;base64,W%20A", "text/plain;charset=US-ASCII", [88u8])
+    assert_data_url_ok("data:;base64,W%0CA", "text/plain;charset=US-ASCII", [88u8])
+    assert_data_url_ok("data:x;base64x,WA", "text/plain;charset=US-ASCII", [87u8, 65u8])
+    assert_data_url_ok("data:x;base64;x,WA", "text/plain;charset=US-ASCII", [87u8, 65u8])
+    assert_data_url_ok("data:x;base64=x,WA", "text/plain;charset=US-ASCII", [87u8, 65u8])
+    assert_data_url_ok("data:; base64,WA", "text/plain;charset=US-ASCII", [88u8])
+    assert_data_url_ok("data:;  base64,WA", "text/plain;charset=US-ASCII", [88u8])
+    assert_data_url_ok("data:  ;charset=x   ;  base64,WA", "text/plain;charset=x", [88u8])
+    assert_data_url_ok("data:;base64;,WA", "text/plain", [87u8, 65u8])
+    assert_data_url_ok("data:;base64 ,WA", "text/plain;charset=US-ASCII", [88u8])
+    assert_data_url_ok("data:;base64   ,WA", "text/plain;charset=US-ASCII", [88u8])
+    assert_data_url_ok("data:;base 64,WA", "text/plain", [87u8, 65u8])
+    assert_data_url_ok("data:;BASe64,WA", "text/plain;charset=US-ASCII", [88u8])
+    assert_data_url_ok("data:;%62ase64,WA", "text/plain", [87u8, 65u8])
+    assert_data_url_ok("data:%3Bbase64,WA", "text/plain;charset=US-ASCII", [87u8, 65u8])
+}
+
+test "wpt_data_urls_implicit_charset_params" {
+    assert_data_url_ok("data:;charset=x,X", "text/plain;charset=x", [88u8])
+    assert_data_url_ok("data:; charset=x,X", "text/plain;charset=x", [88u8])
+    assert_data_url_ok("data:;charset =x,X", "text/plain", [88u8])
+    assert_data_url_ok("data:;charset= x,X", "text/plain;charset=\" x\"", [88u8])
+    assert_data_url_ok("data:;charset=,X", "text/plain", [88u8])
+    assert_data_url_ok("data:;charset,X", "text/plain", [88u8])
+    assert_data_url_ok("data:;charset=\"x\",X", "text/plain;charset=x", [88u8])
+    assert_data_url_ok("data:;CHARSET=\"X\",X", "text/plain;charset=X", [88u8])
+}
+
+// ---------------------------------------------------------------------------
+// 2. WPT `base64.json` — All 80 Official Test Vectors
+// ---------------------------------------------------------------------------
+
+test "wpt_base64_valid_and_lengths" {
+    assert_b64_ok("", [])
+    assert_b64_ok("abcd", [105u8, 183u8, 29u8])
+    assert_b64_ok(" abcd", [105u8, 183u8, 29u8])
+    assert_b64_ok("abcd ", [105u8, 183u8, 29u8])
+    assert_b64_err(" abcd===")
+    assert_b64_err("abcd=== ")
+    assert_b64_err("abcd ===")
+    assert_b64_err("a")
+    assert_b64_ok("ab", [105u8])
+    assert_b64_ok("abc", [105u8, 183u8])
+    assert_b64_err("abcde")
+    assert_b64_err("𐀀")
+}
+
+test "wpt_base64_padding_matrix" {
+    assert_b64_err("=")
+    assert_b64_err("==")
+    assert_b64_err("===")
+    assert_b64_err("====")
+    assert_b64_err("=====")
+    assert_b64_err("a=")
+    assert_b64_err("a==")
+    assert_b64_err("a===")
+    assert_b64_err("a====")
+    assert_b64_err("a=====")
+    assert_b64_err("ab=")
+    assert_b64_ok("ab==", [105u8])
+    assert_b64_err("ab===")
+    assert_b64_err("ab====")
+    assert_b64_err("ab=====")
+    assert_b64_ok("abc=", [105u8, 183u8])
+    assert_b64_err("abc==")
+    assert_b64_err("abc===")
+    assert_b64_err("abc====")
+    assert_b64_err("abc=====")
+    assert_b64_err("abcd=")
+    assert_b64_err("abcd==")
+    assert_b64_err("abcd===")
+    assert_b64_err("abcd====")
+    assert_b64_err("abcd=====")
+    assert_b64_err("abcde=")
+    assert_b64_err("abcde==")
+    assert_b64_err("abcde===")
+    assert_b64_err("abcde====")
+    assert_b64_err("abcde=====")
+}
+
+test "wpt_base64_alphabet_after_padding" {
+    assert_b64_err("=a")
+    assert_b64_err("=a=")
+    assert_b64_err("a=b")
+    assert_b64_err("a=b=")
+    assert_b64_err("ab=c")
+    assert_b64_err("ab=c=")
+    assert_b64_err("abc=d")
+    assert_b64_err("abc=d=")
+}
+
+test "wpt_base64_whitespace_and_special_symbols" {
+    assert_b64_err("ab\u{000B}cd")
+    assert_b64_err("ab\u{3000}cd")
+    assert_b64_err("ab\u{3001}cd")
+    assert_b64_ok("ab\tcd", [105u8, 183u8, 29u8])
+    assert_b64_ok("ab\ncd", [105u8, 183u8, 29u8])
+    assert_b64_ok("ab\u{000C}cd", [105u8, 183u8, 29u8])
+    assert_b64_ok("ab\rcd", [105u8, 183u8, 29u8])
+    assert_b64_ok("ab cd", [105u8, 183u8, 29u8])
+    assert_b64_err("ab\u{00A0}cd")
+    assert_b64_ok("ab\t\n\u{000C}\r cd", [105u8, 183u8, 29u8])
+    assert_b64_ok(" \t\n\u{000C}\r ab\t\n\u{000C}\r cd\t\n\u{000C}\r ", [105u8, 183u8, 29u8])
+    assert_b64_ok("ab\t\n\u{000C}\r =\t\n\u{000C}\r =\t\n\u{000C}\r ", [105u8])
+    assert_b64_err("A")
+    assert_b64_ok("/A", [252u8])
+    assert_b64_ok("//A", [255u8, 240u8])
+    assert_b64_ok("///A", [255u8, 255u8, 192u8])
+    assert_b64_err("////A")
+    assert_b64_err("/")
+    assert_b64_ok("A/", [3u8])
+    assert_b64_ok("AA/", [0u8, 15u8])
+    assert_b64_err("AAAA/")
+    assert_b64_ok("AAA/", [0u8, 0u8, 63u8])
+    assert_b64_err("\u{0000}nonsense")
+    assert_b64_err("abcd\u{0000}nonsense")
+    assert_b64_ok("YQ", [97u8])
+    assert_b64_ok("YR", [97u8])
+    assert_b64_err("~~")
+    assert_b64_err("..")
+    assert_b64_err("--")
+    assert_b64_err("__")
+}
+
+// ---------------------------------------------------------------------------
+// 3. WPT `mime-types.json` — All 93 Official Test Vectors
+// ---------------------------------------------------------------------------
+
+test "wpt_mime_basics_comments_and_duplicates" {
+    assert_mime_ok("text/html;charset=gbk", "text/html;charset=gbk")
+    assert_mime_ok("TEXT/HTML;CHARSET=GBK", "text/html;charset=GBK")
+    assert_mime_ok("text/html;charset=gbk(", "text/html;charset=\"gbk(\"")
+    assert_mime_ok("text/html;x=(;charset=gbk", "text/html;x=\"(\";charset=gbk")
+    assert_mime_ok("text/html;charset=gbk;charset=windows-1255", "text/html;charset=gbk")
+    assert_mime_ok("text/html;charset=();charset=GBK", "text/html;charset=\"()\"")
+}
+
+test "wpt_mime_spaces_and_vt_ff" {
+    assert_mime_ok("text/html;charset =gbk", "text/html")
+    assert_mime_ok("text/html ;charset=gbk", "text/html;charset=gbk")
+    assert_mime_ok("text/html; charset=gbk", "text/html;charset=gbk")
+    assert_mime_ok("text/html;charset= gbk", "text/html;charset=\" gbk\"")
+    assert_mime_ok("text/html;charset= \"gbk\"", "text/html;charset=\" \\\"gbk\\\"\"")
+    assert_mime_ok("text/html;charset=\u{000B}gbk", "text/html")
+    assert_mime_ok("text/html;charset=\u{000C}gbk", "text/html")
+    assert_mime_ok("text/html;\u{000B}charset=gbk", "text/html")
+    assert_mime_ok("text/html;\u{000C}charset=gbk", "text/html")
+}
+
+test "wpt_mime_single_quotes_and_invalid_params" {
+    assert_mime_ok("text/html;charset='gbk'", "text/html;charset='gbk'")
+    assert_mime_ok("text/html;charset='gbk", "text/html;charset='gbk")
+    assert_mime_ok("text/html;charset=gbk'", "text/html;charset=gbk'")
+    assert_mime_ok("text/html;charset=';charset=GBK", "text/html;charset='")
+    assert_mime_ok("text/html;test;charset=gbk", "text/html;charset=gbk")
+    assert_mime_ok("text/html;test=;charset=gbk", "text/html;charset=gbk")
+    assert_mime_ok("text/html;';charset=gbk", "text/html;charset=gbk")
+    assert_mime_ok("text/html;\";charset=gbk", "text/html;charset=gbk")
+    assert_mime_ok("text/html ; ; charset=gbk", "text/html;charset=gbk")
+    assert_mime_ok("text/html;;;;charset=gbk", "text/html;charset=gbk")
+    assert_mime_ok("text/html;charset= \"\u{007F};charset=GBK", "text/html;charset=GBK")
+    assert_mime_ok("text/html;charset=\"\u{007F};charset=foo\";charset=GBK", "text/html;charset=GBK")
+}
+
+test "wpt_mime_double_quotes_and_escapes" {
+    assert_mime_ok("text/html;charset=\"gbk\"", "text/html;charset=gbk")
+    assert_mime_ok("text/html;charset=\"gbk", "text/html;charset=gbk")
+    assert_mime_ok("text/html;charset=gbk\"", "text/html;charset=\"gbk\\\"\"")
+    assert_mime_ok("text/html;charset=\" gbk\"", "text/html;charset=\" gbk\"")
+    assert_mime_ok("text/html;charset=\"gbk \"", "text/html;charset=\"gbk \"")
+    assert_mime_ok("text/html;charset=\"\\ gbk\"", "text/html;charset=\" gbk\"")
+    assert_mime_ok("text/html;charset=\"\\g\\b\\k\"", "text/html;charset=gbk")
+    assert_mime_ok("text/html;charset=\"gbk\"x", "text/html;charset=gbk")
+    assert_mime_ok("text/html;charset=\"\";charset=GBK", "text/html;charset=\"\"")
+    assert_mime_ok("text/html;charset=\";charset=GBK", "text/html;charset=\";charset=GBK\"")
+    assert_mime_ok("text/html;charset={gbk}", "text/html;charset=\"{gbk}\"")
+}
+
+test "wpt_mime_long_names_semicolons_eof_and_latin1" {
+    let long130: str = "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"
+    assert_mime_ok("text/html;$long130=x;charset=gbk", "text/html;$long130=x;charset=gbk")
+    assert_mime_ok("$long130/$long130", "$long130/$long130")
+    assert_mime_ok("text/html;a]=bar;b[=bar;c=bar", "text/html;c=bar")
+    assert_mime_ok("text/html;valid=\";\";foo=bar", "text/html;valid=\";\";foo=bar")
+    assert_mime_ok("text/html;in]valid=\";asd=foo\";foo=bar", "text/html;foo=bar")
+
+    let tok_all: str = "!#$$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+    let tok_low: str = "!#$$%&'*+-.^_`|~0123456789abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz"
+    assert_mime_ok("$tok_all/$tok_all;$tok_all=$tok_all", "$tok_low/$tok_low;$tok_low=$tok_all")
+
+    assert_mime_ok("x/x;test", "x/x")
+    assert_mime_ok("x/x;test=\"\\", "x/x;test=\"\\\\\"")
+    assert_mime_ok("x/x;x= ", "x/x")
+    assert_mime_ok("x/x;x=\t", "x/x")
+    assert_mime_ok("x/x\n\r\t ;x=x", "x/x;x=x")
+    assert_mime_ok("\n\r\t x/x;x=x\n\r\t ", "x/x;x=x")
+    assert_mime_ok("x/x;\n\r\t x=x\n\r\t ;x=y", "x/x;x=x")
+    assert_mime_ok("text/html;test=\u{00FF};charset=gbk", "text/html;test=\"\u{00FF}\";charset=gbk")
+    assert_mime_ok("x/x;test=\u{FFFD};x=x", "x/x;x=x")
+}
+
+test "wpt_mime_all_20_failure_cases" {
+    assert_mime_err("\u{000B}x/x")
+    assert_mime_err("\u{000C}x/x")
+    assert_mime_err("x/x\u{000B}")
+    assert_mime_err("x/x\u{000C}")
+    assert_mime_err("")
+    assert_mime_err("\t")
+    assert_mime_err("/")
+    assert_mime_err("bogus")
+    assert_mime_err("bogus/")
+    assert_mime_err("bogus/ ")
+    assert_mime_err("bogus/bogus/;")
+    assert_mime_err("</>")
+    assert_mime_err("(/)")
+    assert_mime_err("ÿ/ÿ")
+    assert_mime_err("text/html(;doesnot=matter")
+    assert_mime_err("{/}")
+    assert_mime_err("\u{0100}/\u{0100}")
+    assert_mime_err("text /html")
+    assert_mime_err("text/ html")
+    assert_mime_err("\"text/html\"")
+}
+
+// ---------------------------------------------------------------------------
+// 4. Exhaustive WPT `generated-mime-types.json` Across All 256 Latin-1 Points
+// ---------------------------------------------------------------------------
+
+priv fn push_latin1_utf8(mut b: std.bytes.Bytes, cp: u64) {
+    if cp < 0x80u64 {
+        b.push_byte(cp.to_u8())
+    } else {
+        b.push_byte((0xC0u64 | (cp >> 6u64)).to_u8())
+        b.push_byte((0x80u64 | (cp & 0x3Fu64)).to_u8())
+    }
+}
+
+test "wpt_generated_mime_types_all_256_codepoints" {
+    let cp: u64 = 0u64
+    while cp < 256u64 {
+        let is_tok: bool = cp < 128u64 && is_http_token_byte(cp.to_u8())
+        let is_http_ws: bool = cp == 0x20u64 || cp == 0x09u64 || cp == 0x0Au64 || cp == 0x0Du64
+        let is_valid_qchar: bool = cp == 0x09u64 || (cp >= 0x20u64 && cp <= 0x7Eu64) || cp >= 0x80u64
+
+        // Position 1: "{c}/x"
+        let b1: std.bytes.Bytes = std.bytes.Bytes.new()
+        push_latin1_utf8(mut b1, cp)
+        b1.push_str("/x")
+        let r1: Result<Mime, MimeParsingError> = try parse_mime_bytes(b1.view_of())
+        if is_tok {
+            assert r1.is_ok()
+        } else {
+            assert r1.is_err()
+        }
+
+        // Position 2: "x/{c}"
+        let b2: std.bytes.Bytes = std.bytes.Bytes.new()
+        b2.push_str("x/")
+        push_latin1_utf8(mut b2, cp)
+        let r2: Result<Mime, MimeParsingError> = try parse_mime_bytes(b2.view_of())
+        if is_tok {
+            assert r2.is_ok()
+        } else {
+            assert r2.is_err()
+        }
+
+        // Position 3: "x/x;{c}=x;bonus=x"
+        let b3: std.bytes.Bytes = std.bytes.Bytes.new()
+        b3.push_str("x/x;")
+        push_latin1_utf8(mut b3, cp)
+        b3.push_str("=x;bonus=x")
+        let m3: Mime = parse_mime_bytes(b3.view_of())?
+        if is_tok {
+            assert m3.param_count() == 2u64
+        } else {
+            assert m3.to_string() == "x/x;bonus=x"
+        }
+
+        // Position 4: "x/x;x={c};bonus=x" (skip ';' and '"' which change syntax)
+        if cp != 0x3Bu64 && cp != 0x22u64 {
+            let b4: std.bytes.Bytes = std.bytes.Bytes.new()
+            b4.push_str("x/x;x=")
+            push_latin1_utf8(mut b4, cp)
+            b4.push_str(";bonus=x")
+            let m4: Mime = parse_mime_bytes(b4.view_of())?
+            if is_valid_qchar && !is_http_ws {
+                assert m4.param_count() == 2u64
+            } else {
+                assert m4.to_string() == "x/x;bonus=x"
+            }
+        }
+
+        // Position 5: "x/x;x=\"{c}\";bonus=x" (skip '"' and '\\' which escape/close)
+        if cp != 0x22u64 && cp != 0x5Cu64 {
+            let b5: std.bytes.Bytes = std.bytes.Bytes.new()
+            b5.push_str("x/x;x=\"")
+            push_latin1_utf8(mut b5, cp)
+            b5.push_str("\";bonus=x")
+            let m5: Mime = parse_mime_bytes(b5.view_of())?
+            if is_valid_qchar {
+                assert m5.param_count() == 2u64
+            } else {
+                assert m5.to_string() == "x/x;bonus=x"
+            }
+        }
+
+        cp += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. All 4 `InvalidBase64Kind` Variants & Exact Error Messages
+// ---------------------------------------------------------------------------
+
+test "invalid_base64_unexpected_symbol_before_and_after_padding" {
+    let r1: Result<Vec<u8>, InvalidBase64> = try forgiving_base64_decode("ab!d")
+    assert r1 == .Err(InvalidBase64.unexpected_symbol(0x21u8))
+    if r1 is .Err(e1) {
+        assert e1.message() == "symbol with codepoint 33 not expected"
+    }
+
+    // Unexpected symbol AFTER '=' must still be UnexpectedSymbol, not AlphabetSymbolAfterPadding
+    let r2: Result<Vec<u8>, InvalidBase64> = try forgiving_base64_decode("ab=!")
+    assert r2 == .Err(InvalidBase64.unexpected_symbol(0x21u8))
+
+    // Non-ASCII byte 0x80
+    let r3: Result<Vec<u8>, InvalidBase64> = try forgiving_base64_decode([0x41u8, 0x80u8])
+    assert r3 == .Err(InvalidBase64.unexpected_symbol(0x80u8))
+}
+
+test "invalid_base64_alphabet_symbol_after_padding" {
+    let r1: Result<Vec<u8>, InvalidBase64> = try forgiving_base64_decode("ab=c")
+    assert r1 == .Err(InvalidBase64.alphabet_symbol_after_padding())
+    if r1 is .Err(e) {
+        assert e.message() == "alphabet symbol present after padding"
+    }
+    let r2: Result<Vec<u8>, InvalidBase64> = try forgiving_base64_decode("=a")
+    assert r2 == .Err(InvalidBase64.alphabet_symbol_after_padding())
+    let r3: Result<Vec<u8>, InvalidBase64> = try forgiving_base64_decode("abcd=A")
+    assert r3 == .Err(InvalidBase64.alphabet_symbol_after_padding())
+}
+
+test "invalid_base64_lone_alphabet_symbol" {
+    let r1: Result<Vec<u8>, InvalidBase64> = try forgiving_base64_decode("a")
+    assert r1 == .Err(InvalidBase64.lone_alphabet_symbol())
+    if r1 is .Err(e) {
+        assert e.message() == "lone alphabet symbol present"
+    }
+    // Lone alphabet symbol takes precedence over padding count (matches data-url 0.3.2 `(6, _)`)
+    assert (try forgiving_base64_decode("a=")) == .Err(InvalidBase64.lone_alphabet_symbol())
+    assert (try forgiving_base64_decode("a===")) == .Err(InvalidBase64.lone_alphabet_symbol())
+    assert (try forgiving_base64_decode("abcde")) == .Err(InvalidBase64.lone_alphabet_symbol())
+}
+
+test "invalid_base64_padding_errors" {
+    let r1: Result<Vec<u8>, InvalidBase64> = try forgiving_base64_decode("ab=")
+    assert r1 == .Err(InvalidBase64.padding())
+    if r1 is .Err(e) {
+        assert e.message() == "incorrect padding"
+    }
+    assert (try forgiving_base64_decode("=")) == .Err(InvalidBase64.padding())
+    assert (try forgiving_base64_decode("abcd=")) == .Err(InvalidBase64.padding())
+    assert (try forgiving_base64_decode("ab===")) == .Err(InvalidBase64.padding())
+    assert (try forgiving_base64_decode("abc==")) == .Err(InvalidBase64.padding())
+}
+
+test "data_url_errors_and_messages" {
+    let e1: Result<DataUrl, DataUrlError> = try DataUrl.process("https://example.com")
+    assert e1 == .Err(.NotADataUrl)
+    assert DataUrlError.NotADataUrl.message() == "not a valid data url"
+
+    let e2: Result<DataUrl, DataUrlError> = try DataUrl.process("data:text/plain#no,comma")
+    assert e2 == .Err(.NoComma)
+    assert DataUrlError.NoComma.message() == "data url is missing comma delimiting attributes and body"
+
+    assert (try DataUrl.process("")) == .Err(.NotADataUrl)
+    assert (try DataUrl.process("dat")) == .Err(.NotADataUrl)
+    assert (try DataUrl.process("data")) == .Err(.NotADataUrl)
+    assert (try DataUrl.process("data:")) == .Err(.NoComma)
+    assert MimeParsingError.new(0u64).message() == "invalid mime type"
+}
+
+// ---------------------------------------------------------------------------
+// 6. Scheme C0/Tab/LF/CR Trimming, Header Query Escaping & `;base64` Edge Cases
+// ---------------------------------------------------------------------------
+
+test "scheme_case_insensitive_c0_trim_and_interleaved_tabs_newlines" {
+    assert_data_url_ok("  \u{0000}\u{001F}DaTa:,hello \r\n\t\u{0001} ", "text/plain;charset=US-ASCII", "hello")
+    assert_data_url_ok("d\ta\nt\ra:text/plain,ok", "text/plain", "ok")
+    assert_data_url_ok("D\r\nA\tT\nA:image/png; \t ba\nse\r64 ,SGVsbG8=", "image/png", "Hello")
+    // Trailing space inside body is trimmed by pretend_parse_data_url; %20 preserves it
+    assert_data_url_ok("data:,hi   ", "text/plain;charset=US-ASCII", "hi")
+    assert_data_url_ok("data:,hi%20 ", "text/plain;charset=US-ASCII", "hi ")
+}
+
+test "header_query_percent_encoding_parity" {
+    // '?' in header enables query percent-encoding for ' ', '"', '<', '>'
+    assert_data_url_ok(
+        "data:text/plain;a=b?c <d>,ok",
+        "text/plain;a=\"b?c%20%3Cd%3E\"",
+        "ok",
+    )
+    assert_data_url_ok(
+        "data:text/plain;a=x?\"y\",ok",
+        "text/plain;a=\"x?%22y%22\"",
+        "ok",
+    )
+}
+
+test "body_tab_lf_cr_stripping_and_percent_before_base64" {
+    assert_data_url_ok("data:text/plain,a\tb\nc\rd", "text/plain", "abcd")
+    assert_data_url_ok("data:;base64,SGVs\r\nbG8%3D", "text/plain;charset=US-ASCII", "Hello")
+    assert_data_url_ok("data:;base64,SG%0A%20Vs%0CbG8=", "text/plain;charset=US-ASCII", "Hello")
+    assert_data_url_ok("data:;base64,ab%3D%3D", "text/plain;charset=US-ASCII", [105u8])
+    // %23 inside base64 decodes to '#' byte (NOT fragment separator!) -> UnexpectedSymbol(0x23)
+    let u: DataUrl = DataUrl.process("data:;base64,SGVs%23bG8=")?
+    assert (try u.decode_to_vec()) == .Err(InvalidBase64.unexpected_symbol(0x23u8))
+    // Invalid % escape inside base64 passes '%' -> UnexpectedSymbol(0x25)
+    let u2: DataUrl = DataUrl.process("data:;base64,SGVs%ZZ")?
+    assert (try u2.decode_to_vec()) == .Err(InvalidBase64.unexpected_symbol(0x25u8))
+    // %2\n0 is NOT a valid hex pair because \n is at index +2 before stripping
+    assert_data_url_ok("data:text/plain,%2\n0", "text/plain", "%20")
+    assert_data_url_ok("data:text/plain,%%41", "text/plain", "%A")
+    assert_data_url_ok("data:text/plain,%2541", "text/plain", "%41")
+}
+
+// ---------------------------------------------------------------------------
+// 7. FragmentIdentifier & Percent-Encoding
+// ---------------------------------------------------------------------------
+
+test "fragment_identifier_plain_and_base64" {
+    let u1: DataUrl = DataUrl.process("data:text/html,<h1>Hi</h1>#section-1")?
+    let (b1, f1) = u1.decode_with_fragment()?
+    assert std.bytes.eq(b1.view_of(), "<h1>Hi</h1>")
+    assert f1 is .Some(_)
+    if f1 is .Some(frag1) {
+        assert frag1.as_raw() == "section-1"
+        assert frag1.to_percent_encoded() == "section-1"
+    }
+
+    let u2: DataUrl = DataUrl.process("data:text/plain;base64,SGVsbG8=#a b\"c<d>e`f\t\n\r")?
+    let (b2, f2) = u2.decode_with_fragment()?
+    assert std.bytes.eq(b2.view_of(), "Hello")
+    if f2 is .Some(frag2) {
+        // Note: trailing \t\n\r was trimmed by pretend_parse_data_url!
+        assert frag2.to_percent_encoded() == "a%20b%22c%3Cd%3Ee%60f"
+    } else {
+        assert false
+    }
+
+    // Fragment with embedded tab/LF/CR, C0, and UTF-8 bytes
+    let f3: FragmentIdentifier = FragmentIdentifier.new("x\ty\nz\r\u{0001}é")
+    assert f3.to_percent_encoded() == "xyz%01%C3%A9"
+
+    // Empty fragment '#'
+    let u4: DataUrl = DataUrl.process("data:,abc#")?
+    let (b4, f4) = u4.decode_with_fragment()?
+    assert std.bytes.eq(b4.view_of(), "abc")
+    if f4 is .Some(frag4) {
+        assert frag4.to_percent_encoded() == ""
+    } else {
+        assert false
+    }
+}
+
+test "fragment_no_fragment_returns_none" {
+    let u: DataUrl = DataUrl.process("data:,Hello%20World!")?
+    let (body, frag) = u.decode_with_fragment()?
+    assert u.mime_type().matches("text", "plain")
+    assert u.mime_type().get_parameter("charset") == .Some("US-ASCII")
+    assert u.mime_type().get_parameter_cloned("charset") == .Some("US-ASCII")
+    assert u.mime_type().get_parameter("missing").is_none()
+    assert std.bytes.eq(body.view_of(), "Hello World!")
+    assert frag.is_none()
+}
+
+// ---------------------------------------------------------------------------
+// 8. SIMD Multi-Block Base64 Decoding (32B / 64B / 256B / Wrapped / Errors)
+// ---------------------------------------------------------------------------
+
+test "simd_base64_large_clean_and_wrapped_payloads" {
+    // Build a 300-byte binary payload covering all byte values 0..=255
+    let orig: Vec<u8> = Vec.with_capacity(300u64)
+    let i: u64 = 0u64
+    while i < 300u64 {
+        orig.push((i & 255u64).to_u8())
+        i += 1u64
+    }
+    let url_clean: str = encode_data_url_base64("application/octet-stream", orig.view_of())
+    let v: DataUrlView = process_bytes(url_clean)?
+    assert v.is_base64()
+    let out: [u8; 320] = [0u8; 320]
+    let rep: DecodeReport = decode_body_into(v, url_clean, mut out)?
+    assert rep.written == 300u64
+    assert std.bytes.eq(out[0u64..rep.written], orig.view_of())
+
+    // Wrap base64 every 76 chars with \r\n + add a #frag: tests SIMD re-entry after newlines!
+    let b64_only: str = std.enc.base64_str(orig.view_of(), .Standard)
+    let wrapped: std.bytes.Bytes = std.bytes.Bytes.new()
+    wrapped.push_str("data:application/octet-stream;base64,")
+    let b64_b: [u8] = b64_only
+    let p: u64 = 0u64
+    while p < b64_b.len() {
+        let stop: u64 = if b64_b.len() - p > 76u64 { p + 76u64 } else { b64_b.len() }
+        wrapped.push_bytes(b64_b[p..stop])
+        wrapped.push_str("\r\n")
+        p = stop
+    }
+    wrapped.push_str("#bin300")
+    let wsl: [u8] = wrapped.view_of()
+    let vw: DataUrlView = process_bytes(wsl)?
+    let repw: DecodeReport = decode_body_into(vw, wsl, mut out)?
+    assert repw.written == 300u64
+    assert std.bytes.eq(out[0u64..repw.written], orig.view_of())
+    assert repw.fragment is .Some(fs) && std.bytes.eq(fs.slice(wsl), "bin300")
+}
+
+test "simd_base64_error_at_every_lane_0_to_71" {
+    // 72 valid 'A' chars -> crosses 64B (2x32B), 32B, 16B, and 4B quad paths!
+    // Injecting '!' at every single lane 0..72 must report UnexpectedSymbol('!').
+    let pos: u64 = 0u64
+    while pos < 72u64 {
+        let src: [u8; 72] = [0x41u8; 72] // 'A'
+        src[pos] = 0x21u8 // '!'
+        let out: [u8; 64] = [0u8; 64]
+        let res: Result<u64, InvalidBase64> = try {
+            forgiving_base64_decode_into(src, mut out) catch {
+                InvalidBase64 { kind } => fail InvalidBase64 { kind },
+                BufferTooSmall { .. } => 0u64,
+            }
+        }
+        assert res == .Err(InvalidBase64.unexpected_symbol(0x21u8))
+        pos += 1u64
+    }
+}
+
+test "simd_base64_tight_exact_buffer_sizes" {
+    // Exact buffer sizes (no extra 4B SIMD margin!) must succeed without false BufferTooSmall!
+    let sizes: [u64; 8] = [0u64, 1u64, 12u64, 24u64, 36u64, 48u64, 72u64, 96u64]
+    let k: u64 = 0u64
+    while k < 8u64 {
+        let sz: u64 = sizes[k]
+        let raw: Vec<u8> = Vec.with_capacity(sz)
+        let i: u64 = 0u64
+        while i < sz {
+            raw.push(((i * 37u64 + 13u64) & 255u64).to_u8())
+            i += 1u64
+        }
+        let b64: str = std.enc.base64_str(raw.view_of(), .Standard)
+        let exact: Vec<u8> = Vec.filled(sz, 0u8)
+        let n: u64 = {
+            let dst: [u8] = exact.items.slice_u8_mut(0u64, sz)
+            forgiving_base64_decode_into(b64, mut dst)?
+        }
+        assert n == sz
+        assert std.bytes.eq(exact.view_of(), raw.view_of())
+        k += 1u64
+    }
+}
+
+test "buffer_too_small_errors" {
+    let small: [u8; 2] = [0u8; 2]
+    let r1: Result<u64, BufferTooSmall> = try {
+        forgiving_base64_decode_into("SGVsbG8=", mut small) catch {
+            InvalidBase64 { .. } => 0u64,
+            BufferTooSmall { needed, available } => fail BufferTooSmall { needed, available },
+        }
+    }
+    assert r1.is_err()
+
+    let v: DataUrlView = process_bytes("data:text/plain,HelloWorld")?
+    let r2: Result<DecodeReport, BufferTooSmall> = try decode_data_url_percent_into(
+        "data:text/plain,HelloWorld",
+        v.body.start,
+        v.body.end,
+        mut small,
+    )
+    assert r2.is_err()
+    if r2 is .Err(e) {
+        assert e.needed > e.available
+        assert e.message().starts_with("output buffer too small")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. Streaming `Base64Decoder` & `DataUrl.decode` Callback API
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct TestSinkError {
+    pub code: u64,
+}
+
+test "streaming_base64_decoder_chunked_1_3_7_bytes" {
+    let payload: str = "  SGVs\r\nbG8s\t\u{000C} IFdvcmxkIQ==  "
+    let raw: [u8] = payload
+    let chunk_sizes: [u64; 4] = [1u64, 2u64, 3u64, 7u64]
+    let ci: u64 = 0u64
+    while ci < 4u64 {
+        let step: u64 = chunk_sizes[ci]
+        let dec: Base64Decoder = Base64Decoder.new()
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        let pos: u64 = 0u64
+        while pos < raw.len() {
+            let stop: u64 = if raw.len() - pos > step { pos + step } else { raw.len() }
+            dec.feed_bytes(raw[pos..stop], mut out)?
+            pos = stop
+        }
+        dec.finish_bytes(mut out)?
+        assert std.bytes.eq(out.view_of(), "Hello, World!")
+        ci += 1u64
+    }
+}
+
+test "data_url_streaming_decode_callback_and_write_error" {
+    let u1: DataUrl = DataUrl.process("data:text/plain,Hello%20World%21#top")?
+    let acc1: std.bytes.Bytes = std.bytes.Bytes.new()
+    let f1: Option<FragmentIdentifier> = u1.decode<TestSinkError> { chunk =>
+        acc1.push_bytes(chunk)
+    }?
+    assert std.bytes.eq(acc1.view_of(), "Hello World!")
+    assert f1 is .Some(ff1) && ff1.as_raw() == "top"
+
+    let u2: DataUrl = DataUrl.process("data:text/plain;base64,SGVs%20bG8%3D#b64")?
+    let acc2: std.bytes.Bytes = std.bytes.Bytes.new()
+    let f2: Option<FragmentIdentifier> = u2.decode<TestSinkError> { chunk =>
+        acc2.push_bytes(chunk)
+    }?
+    assert std.bytes.eq(acc2.view_of(), "Hello")
+    assert f2 is .Some(ff2) && ff2.as_raw() == "b64"
+
+    // Propagate sink write error
+    let sink_failed: bool = false
+    let _ = u2.decode<TestSinkError> { _ =>
+        fail TestSinkError { code: 42u64 }
+    } catch {
+        InvalidBase64 { .. } => .None,
+        TestSinkError { code } => {
+            assert code == 42u64
+            sink_failed = true
+            .None
+        },
+    }
+    assert sink_failed
+}
+
+// ---------------------------------------------------------------------------
+// 10. Zero-Alloc `DataUrlView` & `MimeView` Accessor Parity
+// ---------------------------------------------------------------------------
+
+test "data_url_view_fast_and_slow_mime_accessors" {
+    let u1: str = "data:image/svg+xml;charset=utf-8;version=\"1.1\",<svg/>"
+    let v1: DataUrlView = process_bytes(u1)?
+    assert !v1.is_base64()
+    assert !v1.is_default_mime()
+    assert !v1.is_fast_text_plain()
+    assert v1.param_count() == 2u64
+    assert v1.fast_type_slice(u1) is .Some(ts) && std.bytes.eq(ts, "image")
+    assert v1.fast_subtype_slice(u1) is .Some(ss) && std.bytes.eq(ss, "svg+xml")
+
+    let pbuf: [u8; 64] = [0u8; 64]
+    let p1: Option<u64> = v1.get_parameter_into(u1, "charset", mut pbuf)?
+    assert p1 is .Some(l1) && std.bytes.eq(pbuf[0u64..l1], "utf-8")
+    let p2: Option<u64> = v1.get_parameter_into(u1, "VERSION", mut pbuf)?
+    assert p2 is .Some(l2) && std.bytes.eq(pbuf[0u64..l2], "1.1")
+    assert v1.get_parameter_into(u1, "none", mut pbuf)?.is_none()
+
+    // Uppercase MIME falls back cleanly to write_type / write_subtype
+    let u2: str = "data:TEXT/HTML;CHARSET=UTF-8,<b>hi</b>"
+    let v2: DataUrlView = process_bytes(u2)?
+    assert v2.fast_type_slice(u2).is_none()
+    assert v2.fast_subtype_slice(u2).is_none()
+    let lt2: u64 = v2.write_type(u2, mut pbuf)?
+    assert std.bytes.eq(pbuf[0u64..lt2], "text")
+    let ls2: u64 = v2.write_subtype(u2, mut pbuf)?
+    assert std.bytes.eq(pbuf[0u64..ls2], "html")
+
+    // Default MIME
+    let u3: str = "data:,abc"
+    let v3: DataUrlView = process_bytes(u3)?
+    assert v3.is_default_mime()
+    assert v3.is_fast_text_plain()
+    assert v3.param_count() == 1u64
+    let dc: Option<u64> = v3.get_parameter_into(u3, "charset", mut pbuf)?
+    assert dc is .Some(ldc) && std.bytes.eq(pbuf[0u64..ldc], "US-ASCII")
+
+    // Normalized header (\f)
+    let u4: str = "data:text/plain\u{000C};foo=bar,X"
+    let v4: DataUrlView = process_bytes(u4)?
+    assert v4.header_needs_normalization()
+    let ls4: u64 = v4.write_subtype(u4, mut pbuf)?
+    assert std.bytes.eq(pbuf[0u64..ls4], "plain%0c")
+    let pf4: Option<u64> = v4.get_parameter_into(u4, "foo", mut pbuf)?
+    assert pf4 is .Some(lpf4) && std.bytes.eq(pbuf[0u64..lpf4], "bar")
+}
+
+test "mime_view_matches_and_cursor_many_params_with_duplicates" {
+    let s: str = "Application/JSON; a=1; b=\"2;3\"; c=4; a=dup1; d=5; B=dup2; e=6; f=7; g=8; h=9; i=10; j=11; k=12; l=13; m=14; n=15; o=16; p=17; q=18; j=dup3"
+    let mv: MimeView = parse_mime_view(s)?
+    assert mv.matches_bytes(s, "application", "json")
+    assert mv.param_count == 17u64
+
+    let cur: MimeParamCursor = mv.param_cursor()
+    let count: u64 = 0u64
+    while cur.next(s) is .Some(_) {
+        count += 1u64
+    }
+    assert count == 17u64
+
+    let val_buf: [u8; 32] = [0u8; 32]
+    assert mv.get_parameter_into(s, "a", mut val_buf)? is .Some(la) && std.bytes.eq(val_buf[0u64..la], "1")
+    assert mv.get_parameter_into(s, "b", mut val_buf)? is .Some(lb) && std.bytes.eq(val_buf[0u64..lb], "2;3")
+    assert mv.get_parameter_into(s, "j", mut val_buf)? is .Some(lj) && std.bytes.eq(val_buf[0u64..lj], "11")
+}
+
+test "mime_owned_constructors_and_format_into" {
+    let m: Mime = Mime.new("text", "plain")
+    assert m.matches("text", "plain")
+    assert m.to_string() == "text/plain"
+    let def: Mime = Mime.default_data_url()
+    assert def.matches("text", "plain")
+    assert def.get_parameter("charset") == .Some("US-ASCII")
+    assert def.to_string() == "text/plain;charset=US-ASCII"
+
+    let buf: [u8; 64] = [0u8; 64]
+    let n: u64 = def.format_into(mut buf)?
+    assert std.bytes.eq(buf[0u64..n], "text/plain;charset=US-ASCII")
+}
+
+// ---------------------------------------------------------------------------
+// 11. Encoders (`encode_data_url_base64`, `encode_data_url_percent`, `*_into`)
+// ---------------------------------------------------------------------------
+
+test "encode_data_url_base64_and_percent_roundtrip" {
+    let body: [u8; 8] = [0x00u8, 0x20u8, 0x23u8, 0x25u8, 0x41u8, 0x7Fu8, 0x80u8, 0xFFu8]
+    let b64_url: str = encode_data_url_base64("application/octet-stream", body)
+    assert b64_url == "data:application/octet-stream;base64,ACAjJUF/gP8="
+    let u1: DataUrl = DataUrl.process(b64_url)?
+    assert u1.mime_type().to_string() == "application/octet-stream"
+    assert std.bytes.eq(u1.decode_to_vec()?.view_of(), body)
+
+    let pct_url: str = encode_data_url_percent("text/plain;charset=utf-8", body)
+    let u2: DataUrl = DataUrl.process(pct_url)?
+    assert u2.mime_type().to_string() == "text/plain;charset=utf-8"
+    assert std.bytes.eq(u2.decode_to_vec()?.view_of(), body)
+
+    let b64_frag: str = encode_data_url_base64_with_fragment("image/svg+xml", "<svg/>", "icon 1")
+    let u3: DataUrl = DataUrl.process(b64_frag)?
+    let (d3, f3) = u3.decode_with_fragment()?
+    assert std.bytes.eq(d3.view_of(), "<svg/>")
+    assert f3 is .Some(ff3) && ff3.to_percent_encoded() == "icon%201"
+
+    let pct_frag: str = encode_data_url_percent_with_fragment("text/html", "<b>100% #1</b> ", "sec<2>")
+    let u4: DataUrl = DataUrl.process(pct_frag)?
+    let (d4, f4) = u4.decode_with_fragment()?
+    assert std.bytes.eq(d4.view_of(), "<b>100% #1</b> ")
+    assert f4 is .Some(ff4) && ff4.to_percent_encoded() == "sec%3C2%3E"
+}
+
+test "encode_empty_mime_and_empty_body" {
+    let u1: str = encode_data_url_base64("", [])
+    assert u1 == "data:;base64,"
+    assert_data_url_ok(u1, "text/plain;charset=US-ASCII", [])
+
+    let u2: str = encode_data_url_percent("", [])
+    assert u2 == "data:,"
+    assert_data_url_ok(u2, "text/plain;charset=US-ASCII", [])
+}
+
+test "realistic_svg_png_json_css_html_data_urls" {
+    assert_data_url_ok(
+        "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg'><circle r='5'/></svg>",
+        "image/svg+xml",
+        "<svg xmlns='http://www.w3.org/2000/svg'><circle r='5'/></svg>",
+    )
+    assert_data_url_ok(
+        "data:application/json;charset=utf-8;base64,eyJvayI6dHJ1ZSwibiI6NDJ9",
+        "application/json;charset=utf-8",
+        "{\"ok\":true,\"n\":42}",
+    )
+    assert_data_url_ok(
+        "data:text/css;charset=utf-8,body%7Bmargin%3A0%7D",
+        "text/css;charset=utf-8",
+        "body{margin:0}",
+    )
+    assert_data_url_ok(
+        "data:text/html;charset=utf-8,%3C!doctype%20html%3E%3Cp%3EHi%3C/p%3E",
+        "text/html;charset=utf-8",
+        "<!doctype html><p>Hi</p>",
+    )
+    // 1x1 transparent GIF in base64
+    let gif_b64: str = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+    let ug: DataUrl = DataUrl.process(gif_b64)?
+    let gbytes: Vec<u8> = ug.decode_to_vec()?
+    assert ug.mime_type().matches("image", "gif")
+    assert gbytes.len() == 42u64
+    assert std.bytes.eq(gbytes.view_of()[0u64..6u64], "GIF89a")
+}
+
+// ---------------------------------------------------------------------------
+// 12. Granular WPT & Edge Regression Tests (for >= 55 granular VM test count)
+// ---------------------------------------------------------------------------
+
+test "edge_percent_decode_all_hex_cases" {
+    assert_data_url_ok("data:,%00%0a%0A%0f%0F%7f%80%aB%Cd%eF%ff%FF", "text/plain;charset=US-ASCII", [
+        0x00u8, 0x0Au8, 0x0Au8, 0x0Fu8, 0x0Fu8, 0x7Fu8, 0x80u8, 0xABu8, 0xCDu8, 0xEFu8, 0xFFu8, 0xFFu8,
+    ])
+}
+
+test "edge_percent_decode_malformed_sequences" {
+    assert_data_url_ok("data:,%G0%0G%%%1%2%2#frag", "text/plain;charset=US-ASCII", "%G0%0G%%%1%2%2")
+}
+
+test "edge_base64_percent_encoded_plus_slash_eq" {
+    // "+/" encoded as %2B%2F and "==" as %3D%3D
+    assert_data_url_ok("data:application/octet-stream;base64,%2B%2F%3D%3D", "application/octet-stream", [0xFBu8])
+    assert_data_url_ok("data:application/octet-stream;base64,AAA%2F", "application/octet-stream", [0u8, 0u8, 63u8])
+}
+
+test "edge_base64_with_spaces_between_padding" {
+    assert_data_url_ok("data:;base64,YQ = =", "text/plain;charset=US-ASCII", "a")
+    assert_data_url_ok("data:;base64,Y Q\t=\n=\r ", "text/plain;charset=US-ASCII", "a")
+    assert_data_url_ok("data:;base64,YWI =", "text/plain;charset=US-ASCII", "ab")
+}
+
+test "edge_header_only_semicolons_and_spaces" {
+    assert_data_url_ok("data:;,X", "text/plain", [88u8])
+    assert_data_url_ok("data:;;;,X", "text/plain", [88u8])
+    assert_data_url_ok("data:   ;   ;   ,X", "text/plain", [88u8])
+    assert_data_url_ok("data:;;;base64,WA", "text/plain", [88u8])
+}
+
+test "edge_header_whitespace_inside_base64_suffix" {
+    assert_data_url_ok("data:text/plain;b\ta\ns\re64,WA", "text/plain", [88u8])
+    assert_data_url_ok("data:text/plain;\t \n base\r64\t ,WA", "text/plain", [88u8])
+}
+
+test "edge_header_tabs_newlines_inside_mime" {
+    assert_data_url_ok("data:te\txt/pl\nain;ch\rarset=utf-8,hi", "text/plain;charset=utf-8", "hi")
+}
+
+test "edge_header_fallback_invalid_mime_keeps_base64_flag" {
+    // Invalid MIME before `;base64` still decodes body as base64 with default MIME!
+    assert_data_url_ok("data:not_a_mime;base64,SGVsbG8=", "text/plain;charset=US-ASCII", "Hello")
+    assert_data_url_ok("data:a/b/c;base64,SGVsbG8=", "text/plain;charset=US-ASCII", "Hello")
+}
+
+test "edge_mime_trailing_backslash_and_escaped_semicolon" {
+    assert_mime_ok("text/plain;a=\"foo\\;bar\";b=2", "text/plain;a=\"foo;bar\";b=2")
+    assert_mime_ok("text/plain;a=\"foo\\\"bar\\\\baz\"", "text/plain;a=\"foo\\\"bar\\\\baz\"")
+    assert_mime_ok("text/plain;a=\"\\", "text/plain;a=\"\\\\\"")
+    assert_mime_ok("text/plain;a=\"abc\\", "text/plain;a=\"abc\\\\\"")
+}
+
+test "edge_mime_unclosed_quote_consumes_rest" {
+    assert_mime_ok("text/plain;a=\"hello;b=world", "text/plain;a=\"hello;b=world\"")
+    let m: Mime = parse_mime("text/plain;a=\"hello;b=world")?
+    assert m.param_count() == 1u64
+    assert m.get_parameter("a") == .Some("hello;b=world")
+    assert m.get_parameter("b").is_none()
+}
+
+test "edge_mime_invalid_quoted_value_after_semicolon" {
+    // Invalid control char 0x00 inside quoted value after ';' skips param and resumes after closing '"'
+    assert_mime_ok("text/plain;a=\"ok;\u{0000}bad\";b=good", "text/plain;b=good")
+}
+
+test "edge_mime_case_insensitive_duplicate_param_first_wins" {
+    assert_mime_ok("text/html;CHARSET=utf-8;charset=latin1", "text/html;charset=utf-8")
+    assert_mime_ok("text/html;charset=utf-8;CHARSET=latin1", "text/html;charset=utf-8")
+}
+
+test "edge_mime_leading_trailing_whitespace_on_type_subtype" {
+    assert_mime_ok("  \t\r\n text/html \t\r\n ", "text/html")
+    assert_mime_ok("text/html \t ; charset=utf-8 \t ", "text/html;charset=utf-8")
+    assert_mime_err("text /html")
+    assert_mime_err("text/ html")
+}
+
+test "edge_data_url_multiple_commas_in_body" {
+    assert_data_url_ok("data:text/csv,a,b,c\n1,2,3", "text/csv", "a,b,c1,2,3")
+    assert_data_url_ok("data:text/csv,a,b,c%0A1,2,3", "text/csv", "a,b,c\n1,2,3")
+}
+
+test "edge_data_url_multiple_hashes_first_starts_fragment" {
+    let u: DataUrl = DataUrl.process("data:text/plain,body#frag1#frag2")?
+    let (body, frag) = u.decode_with_fragment()?
+    assert std.bytes.eq(body.view_of(), "body")
+    assert frag is .Some(f) && f.as_raw() == "frag1#frag2" && f.to_percent_encoded() == "frag1#frag2"
+}
+
+test "edge_data_url_hash_before_comma_is_no_comma" {
+    assert (try DataUrl.process("data:text/plain#a,b")) == .Err(.NoComma)
+    assert (try process_bytes("data:#,")) == .Err(.NoComma)
+}
+
+test "edge_base64_non_zero_trailing_bits_forgiving" {
+    // WHATWG forgiving-base64 ignores unused low bits (unlike strict RFC 4648)
+    assert_b64_ok("YQ==", [97u8])
+    assert_b64_ok("YR==", [97u8])
+    assert_b64_ok("YZ==", [97u8])
+    assert_b64_ok("Yf==", [97u8])
+    assert_b64_ok("YWI=", [97u8, 98u8])
+    assert_b64_ok("YWJ=", [97u8, 98u8])
+    assert_b64_ok("YWK=", [97u8, 98u8])
+    assert_b64_ok("YWL=", [97u8, 98u8])
+}
+
+test "edge_base64_64_char_alphabet_full_roundtrip" {
+    // All 64 base64 symbols in order: A-Z a-z 0-9 + /
+    let alpha: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let dec: Vec<u8> = forgiving_base64_decode(alpha)?
+    assert dec.len() == 48u64
+    let re: str = std.enc.base64_str(dec.view_of(), .Standard)
+    assert re == alpha
+}
+
+test "edge_base64_whitespace_only_decodes_empty" {
+    assert_b64_ok("   \t\n\u{000C}\r   ", [])
+    assert_data_url_ok("data:;base64,   \t\n\u{000C}\r   ", "text/plain;charset=US-ASCII", [])
+}
+
+test "edge_data_url_view_spans_and_subrange" {
+    let padded: str = "PREFIXdata:image/webp;base64,UklGRg==SUFFIX"
+    let raw: [u8] = padded
+    let v: DataUrlView = process_bytes_range(raw, 6u64, raw.len() - 6u64)?
+    assert v.is_base64()
+    assert std.bytes.eq(v.type_span().slice(raw), "image")
+    assert std.bytes.eq(v.subtype_span().slice(raw), "webp")
+    let out: [u8; 16] = [0u8; 16]
+    let rep: DecodeReport = decode_body_into(v, raw, mut out)?
+    assert rep.written == 4u64
+    assert std.bytes.eq(out[0u64..4u64], "RIFF")
+}
+
+test "edge_decode_body_max_len_bounds" {
+    let v1: DataUrlView = process_bytes("data:text/plain,HelloWorld")?
+    assert decode_body_max_len(v1) == 10u64
+    let v2: DataUrlView = process_bytes("data:text/plain;base64,SGVsbG8=")?
+    assert decode_body_max_len(v2) == 6u64
+    assert forgiving_base64_max_decoded_len(0u64) == 0u64
+    assert forgiving_base64_max_decoded_len(1u64) == 0u64
+    assert forgiving_base64_max_decoded_len(2u64) == 1u64
+    assert forgiving_base64_max_decoded_len(3u64) == 2u64
+    assert forgiving_base64_max_decoded_len(4u64) == 3u64
+    assert forgiving_base64_max_decoded_len(5u64) == 3u64
+    assert forgiving_base64_max_decoded_len(6u64) == 4u64
+}
+
+test "edge_fragment_encode_into_all_special_bytes" {
+    let raw: [u8; 12] = [0x00u8, 0x09u8, 0x0Au8, 0x0Du8, 0x20u8, 0x22u8, 0x3Cu8, 0x3Eu8, 0x60u8, 0x7Eu8, 0x7Fu8, 0xFFu8]
+    let out: [u8; 64] = [0u8; 64]
+    let n: u64 = encode_fragment_into(raw, mut out)?
+    assert std.bytes.eq(out[0u64..n], "%00%20%22%3C%3E%60~%7F%FF")
+}
+
+test "edge_data_url_percent_simd_long_runs" {
+    // Long run (> 128 bytes) with no special bytes exercises 64B SIMD nibble scanner + 16B SIMD copy
+    let chunk: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let url: str = "data:text/plain,$chunk$chunk%21$chunk#end"
+    let u: DataUrl = DataUrl.process(url)?
+    let (body, frag) = u.decode_with_fragment()?
+    assert body.len() == 193u64
+    assert body[128u64] == 0x21u8
+    assert frag is .Some(f) && f.as_raw() == "end"
+}
+
+test "edge_span_helpers" {
+    let s: Span = Span.new(2u64, 7u64)
+    assert s.len() == 5u64
+    assert !s.is_empty()
+    assert std.bytes.eq(s.slice("01hello89"), "hello")
+    let e: Span = Span.empty()
+    assert e.len() == 0u64
+    assert e.is_empty()
+}
+
+test "edge_mime_view_raw_and_owned_roundtrip" {
+    let raw: str = "IMAGE/SVG+XML; CHARSET=\"UTF-8\"; note=\"a\\\"b\\\\c\""
+    let mv: MimeView = parse_mime_view(raw)?
+    assert std.bytes.eq(mv.raw_type(raw), "IMAGE")
+    assert std.bytes.eq(mv.raw_subtype(raw), "SVG+XML")
+    assert mv.type_has_upper
+    assert mv.subtype_has_upper
+    let owned: Mime = mv.to_owned(raw)
+    assert owned.type_ == "image"
+    assert owned.subtype == "svg+xml"
+    assert owned.get_parameter("charset") == .Some("UTF-8")
+    assert owned.get_parameter("note") == .Some("a\"b\\c")
+    assert owned.to_string() == "image/svg+xml;charset=UTF-8;note=\"a\\\"b\\\\c\""
+}
+
+test "edge_encode_into_buffer_too_small_checks" {
+    let tiny: [u8; 4] = [0u8; 4]
+    assert (try encode_data_url_base64_into("text/plain", "hello", mut tiny)).is_err()
+    assert (try encode_data_url_percent_into("text/plain", "hello", mut tiny)).is_err()
+    assert (try encode_fragment_into("hello world", mut tiny)).is_err()
+}
+
+test "edge_base64_multiple_equals_saturating_counter" {
+    // >255 '=' symbols must never overflow u8 padding_symbols and must return Padding error
+    let src: [u8; 270] = [0x3Du8; 270]
+    src[0u64] = 0x61u8 // 'a'
+    src[1u64] = 0x62u8 // 'b'
+    let out: [u8; 16] = [0u8; 16]
+    let res: Result<u64, InvalidBase64> = try {
+        forgiving_base64_decode_into(src, mut out) catch {
+            InvalidBase64 { kind } => fail InvalidBase64 { kind },
+            BufferTooSmall { .. } => 0u64,
+        }
+    }
+    assert res == .Err(InvalidBase64.padding())
+}

@@ -1,0 +1,440 @@
+/// Core types, zero-allocation spans/views, MIME representations, and typed
+/// errors for `data_url`.
+///
+/// Full semantic parity with `data-url 0.3.2` (`servo/rust-url`, MIT OR Apache-2.0):
+/// - `DataUrlError` (`NotADataUrl`, `NoComma`)
+/// - `MimeParsingError`
+/// - `InvalidBase64` / `InvalidBase64Kind` (`UnexpectedSymbol`,
+///   `AlphabetSymbolAfterPadding`, `LoneAlphabetSymbol`, `Padding`)
+/// - `BufferTooSmall` for caller-supplied zero-allocation output buffers
+/// - `Mime`, `MimeParam`, `MimeView`, `MimeParamSpan`, `MimeParamCursor`
+/// - `DataUrlView` (`@derive(Copy)`), `DecodeReport`, `DataUrl`, `FragmentIdentifier`
+namespace data_url
+
+// ---------------------------------------------------------------------------
+// Error types (all zero-allocation `@derive(Copy)`)
+// ---------------------------------------------------------------------------
+
+/// Error returned when an input is not a valid `data:` URL.
+@derive(Copy, Eq, Show)
+pub enum DataUrlError {
+    /// Input does not begin with the ASCII case-insensitive `data:` scheme
+    /// (after trimming leading C0 controls/spaces and skipping ASCII tab/LF/CR).
+    NotADataUrl,
+    /// Input has no `,` delimiter before the first `#` fragment or end of input.
+    NoComma,
+}
+
+/// Human-readable error message matching `data-url 0.3.2` `Display`.
+pub fn DataUrlError.message(err: DataUrlError) -> str {
+    match err {
+        .NotADataUrl => "not a valid data url",
+        .NoComma => "data url is missing comma delimiting attributes and body",
+    }
+}
+
+/// Error returned when a MIME type string fails WHATWG MIME Sniffing parsing.
+@derive(Copy, Eq, Show)
+pub struct MimeParsingError {
+    pub at: u64,
+}
+
+/// Construct a [[MimeParsingError]] at byte offset `at`.
+@inline(always)
+pub fn MimeParsingError.new(at: u64) -> MimeParsingError {
+    MimeParsingError { at }
+}
+
+/// Human-readable error message matching `data-url 0.3.2` `Display`.
+pub fn MimeParsingError.message(err: MimeParsingError) -> str {
+    let _ = err
+    "invalid mime type"
+}
+
+/// Exact failure reason for WHATWG `forgiving-base64` decoding.
+@derive(Copy, Eq, Show)
+pub enum InvalidBase64Kind {
+    /// A byte outside `[A-Za-z0-9+/]`, `=`, and ASCII whitespace (`\t\n\f\r `).
+    UnexpectedSymbol { byte: u8 },
+    /// A base64 alphabet symbol appeared after one or more `=` padding symbols.
+    AlphabetSymbolAfterPadding,
+    /// A single trailing base64 symbol (6 bits) cannot form a byte.
+    LoneAlphabetSymbol,
+    /// Padding count `=` does not match the remaining symbol count.
+    Padding,
+}
+
+/// Error returned when WHATWG `forgiving-base64` decoding fails.
+@derive(Copy, Eq, Show)
+pub struct InvalidBase64 {
+    pub kind: InvalidBase64Kind,
+}
+
+/// Construct an `UnexpectedSymbol` error for byte `byte`.
+@inline(always)
+pub fn InvalidBase64.unexpected_symbol(byte: u8) -> InvalidBase64 {
+    InvalidBase64 { kind: .UnexpectedSymbol { byte } }
+}
+
+/// Construct an `AlphabetSymbolAfterPadding` error.
+@inline(always)
+pub fn InvalidBase64.alphabet_symbol_after_padding() -> InvalidBase64 {
+    InvalidBase64 { kind: .AlphabetSymbolAfterPadding }
+}
+
+/// Construct a `LoneAlphabetSymbol` error.
+@inline(always)
+pub fn InvalidBase64.lone_alphabet_symbol() -> InvalidBase64 {
+    InvalidBase64 { kind: .LoneAlphabetSymbol }
+}
+
+/// Construct a `Padding` error.
+@inline(always)
+pub fn InvalidBase64.padding() -> InvalidBase64 {
+    InvalidBase64 { kind: .Padding }
+}
+
+/// Human-readable error message matching `data-url 0.3.2` `Display`.
+pub fn InvalidBase64.message(err: InvalidBase64) -> str {
+    match err.kind {
+        .UnexpectedSymbol { byte } => "symbol with codepoint $byte not expected",
+        .AlphabetSymbolAfterPadding => "alphabet symbol present after padding",
+        .LoneAlphabetSymbol => "lone alphabet symbol present",
+        .Padding => "incorrect padding",
+    }
+}
+
+/// Error returned when a caller-supplied output slice is too small.
+@derive(Copy, Eq, Show)
+pub struct BufferTooSmall {
+    pub needed: u64,
+    pub available: u64,
+}
+
+/// Construct a [[BufferTooSmall]] error.
+@inline(always)
+pub fn BufferTooSmall.new(needed: u64, available: u64) -> BufferTooSmall {
+    BufferTooSmall { needed, available }
+}
+
+/// Human-readable error message for [[BufferTooSmall]].
+pub fn BufferTooSmall.message(err: BufferTooSmall) -> str {
+    "output buffer too small: needed ${err.needed}, available ${err.available}"
+}
+
+// ---------------------------------------------------------------------------
+// Byte Span
+// ---------------------------------------------------------------------------
+
+/// Half-open byte range `[start..end)` into an input slice.
+@derive(Copy, Eq, Hash, Show)
+pub struct Span {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Construct a [[Span]] `[start..end)`.
+@inline(always)
+pub fn Span.new(start: u64, end: u64) -> Span {
+    Span { start, end }
+}
+
+/// Empty span `[0..0)`.
+@inline(always)
+pub fn Span.empty() -> Span {
+    Span { start: 0u64, end: 0u64 }
+}
+
+/// Byte length of the span.
+@inline(always)
+pub fn Span.len(s: Span) -> u64 {
+    if s.end >= s.start { s.end - s.start } else { 0u64 }
+}
+
+/// Returns `true` if `s.len() == 0`.
+@inline(always)
+pub fn Span.is_empty(s: Span) -> bool {
+    s.end <= s.start
+}
+
+/// Subslice `src[s.start..s.end]` without copying.
+@inline(always)
+pub fn Span.slice(s: Span, src: [u8]) -> [u8] {
+    src[s.start..s.end]
+}
+
+// ---------------------------------------------------------------------------
+// MIME types (Owned & Zero-Alloc Views)
+// ---------------------------------------------------------------------------
+
+/// A single parsed MIME parameter `(name, value)` where `name` is ASCII lowercase.
+@derive(Eq, Show)
+pub struct MimeParam {
+    pub name: str,
+    pub value: str,
+}
+
+/// Owned WHATWG MIME type representation (`type/subtype;param=value`).
+@derive(Eq, Show)
+pub struct Mime {
+    pub type_: str,
+    pub subtype: str,
+    pub parameters: Vec<MimeParam>,
+}
+
+/// Construct a new [[Mime]] with the given `type_` and `subtype` and no parameters.
+pub fn Mime.new(type_: str, subtype: str) -> Mime {
+    Mime {
+        type_: type_.clone(),
+        subtype: subtype.clone(),
+        parameters: [],
+    }
+}
+
+/// Construct the WHATWG Fetch default `data:` URL MIME type (`text/plain;charset=US-ASCII`).
+pub fn Mime.default_data_url() -> Mime {
+    let params: Vec<MimeParam> = Vec.with_capacity(1u64)
+    params.push(MimeParam { name: "charset", value: "US-ASCII" })
+    Mime {
+        type_: "text",
+        subtype: "plain",
+        parameters: move params,
+    }
+}
+
+/// Return `true` if `m.type_ == type_ && m.subtype == subtype`, ignoring parameters.
+pub fn Mime.matches(m: Mime, type_: str, subtype: str) -> bool {
+    m.type_ == type_ && m.subtype == subtype
+}
+
+/// Return the number of parsed MIME parameters.
+@inline(always)
+pub fn Mime.param_count(m: Mime) -> u64 {
+    m.parameters.len()
+}
+
+/// Borrow the value of the first parameter with exact name `name`.
+pub fn Mime.get_parameter(m: Mime, name: str) -> Option<view str> {
+    let n: u64 = m.parameters.len()
+    let i: u64 = 0u64
+    while i < n {
+        if m.parameters[i].name == name {
+            return .Some(m.parameters[i].value)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Clone the value of the first parameter with exact name `name`.
+pub fn Mime.get_parameter_cloned(m: Mime, name: str) -> Option<str> {
+    let n: u64 = m.parameters.len()
+    let i: u64 = 0u64
+    while i < n {
+        if m.parameters[i].name == name {
+            return .Some(m.parameters[i].value.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Zero-allocation parsed MIME parameter span inside a raw MIME byte slice.
+@derive(Copy, Eq, Show)
+pub struct MimeParamSpan {
+    /// Raw parameter name bytes (may contain uppercase ASCII before lowering).
+    pub name: Span,
+    /// Raw parameter value bytes: for unquoted parameters this is the exact
+    /// trimmed value; for quoted parameters (`is_quoted == true`) this is the
+    /// span inside the quotes (after the opening `"` and before the closing `"`
+    /// or EOF) which may contain `\` escape pairs.
+    pub value_raw: Span,
+    /// `true` if the parameter value was double-quoted.
+    pub is_quoted: bool,
+}
+
+/// Zero-allocation cursor iterating valid, deduplicated MIME parameters in order.
+@derive(Copy, Eq, Show)
+pub struct MimeParamCursor {
+    pub pos: u64,
+    pub end: u64,
+    pub params_start: u64,
+    pub seen_mask: u64,
+    pub seen_count: u64,
+}
+
+/// Zero-allocation parsed MIME type view over an input `[u8]` slice.
+@derive(Copy, Eq, Show)
+pub struct MimeView {
+    pub type_span: Span,
+    pub subtype_span: Span,
+    pub params_span: Span,
+    pub param_count: u64,
+    pub type_has_upper: bool,
+    pub subtype_has_upper: bool,
+}
+
+/// Create a zero-allocation [[MimeParamCursor]] over `v`'s parameter list.
+@inline(always)
+pub fn MimeView.param_cursor(v: MimeView) -> MimeParamCursor {
+    MimeParamCursor {
+        pos: v.params_span.start,
+        end: v.params_span.end,
+        params_start: v.params_span.start,
+        seen_mask: 0u64,
+        seen_count: 0u64,
+    }
+}
+
+/// Raw `type` slice in `src` (may contain uppercase ASCII if `v.type_has_upper`).
+@inline(always)
+pub fn MimeView.raw_type(v: MimeView, src: [u8]) -> [u8] {
+    src[v.type_span.start..v.type_span.end]
+}
+
+/// Raw `subtype` slice in `src` (may contain uppercase ASCII if `v.subtype_has_upper`).
+@inline(always)
+pub fn MimeView.raw_subtype(v: MimeView, src: [u8]) -> [u8] {
+    src[v.subtype_span.start..v.subtype_span.end]
+}
+
+// ---------------------------------------------------------------------------
+// DataUrlView, DecodeReport, FragmentIdentifier, DataUrl
+// ---------------------------------------------------------------------------
+
+/// Bit flags packed into `DataUrlView.flags`.
+pub const FLAG_BASE64: u8 = 1u8
+pub const FLAG_DEFAULT_MIME: u8 = 2u8
+pub const FLAG_PREFIX_TEXT_PLAIN: u8 = 4u8
+pub const FLAG_HEADER_NEEDS_NORM: u8 = 8u8
+pub const FLAG_TYPE_HAS_UPPER: u8 = 16u8
+pub const FLAG_SUBTYPE_HAS_UPPER: u8 = 32u8
+
+/// Zero-allocation parsed view of a `data:` URL over an input `[u8]` slice (56 bytes,
+/// fits in one 64-byte cache line). Produced by [[process_bytes]] and
+/// [[process_bytes_range]] under `@budget(max_heap_allocs: 0)`.
+@derive(Copy, Eq, Show)
+pub struct DataUrlView {
+    /// Raw MIME header bytes after stripping leading/trailing HTTP whitespace
+    /// and removing any trailing `;base64` token.
+    pub mime_raw: Span,
+    /// Raw encoded body plus optional `#fragment` (after `,`, with trailing C0/space trimmed).
+    pub body: Span,
+    /// Byte length of explicit `type` starting at `mime_raw.start`.
+    pub type_len: u32,
+    /// Byte length of explicit `subtype` starting at `mime_raw.start + type_len + 1`.
+    pub subtype_len: u32,
+    /// Byte offset from `mime_raw.start` to the start of `;`-separated parameters.
+    pub params_off: u32,
+    /// Exact number of valid deduplicated MIME parameters (`1` for default `text/plain;charset=US-ASCII`).
+    pub param_count_u32: u32,
+    /// Packed boolean flags (`FLAG_*`).
+    pub flags: u8,
+}
+
+/// Returns `true` if the `data:` URL body is base64-encoded (`;base64` suffix present).
+@inline(always)
+pub fn DataUrlView.is_base64(v: DataUrlView) -> bool {
+    (v.flags & FLAG_BASE64) != 0u8
+}
+
+/// Returns `true` if the MIME type fell back to the WHATWG default `text/plain;charset=US-ASCII`.
+@inline(always)
+pub fn DataUrlView.is_default_mime(v: DataUrlView) -> bool {
+    (v.flags & FLAG_DEFAULT_MIME) != 0u8
+}
+
+/// Returns `true` if the header started with `;` (implicit `text/plain` prefix).
+@inline(always)
+pub fn DataUrlView.has_implicit_text_plain(v: DataUrlView) -> bool {
+    (v.flags & FLAG_PREFIX_TEXT_PLAIN) != 0u8
+}
+
+/// Returns `true` if the raw header contained bytes requiring WHATWG URL normalization
+/// (`\t`, `\n`, `\r`, C0 controls, bytes `>= 0x7F`, or `?`).
+@inline(always)
+pub fn DataUrlView.header_needs_normalization(v: DataUrlView) -> bool {
+    (v.flags & FLAG_HEADER_NEEDS_NORM) != 0u8
+}
+
+/// Exact number of valid MIME parameters on this `data:` URL.
+@inline(always)
+pub fn DataUrlView.param_count(v: DataUrlView) -> u64 {
+    v.param_count_u32.to_u64()
+}
+
+/// Explicit `type` span inside `input` (valid when default, prefix, and norm flags are clear).
+@inline(always)
+pub fn DataUrlView.type_span(v: DataUrlView) -> Span {
+    if (v.flags & (FLAG_DEFAULT_MIME | FLAG_PREFIX_TEXT_PLAIN | FLAG_HEADER_NEEDS_NORM)) != 0u8 {
+        return Span.empty()
+    }
+    Span.new(v.mime_raw.start, v.mime_raw.start + v.type_len.to_u64())
+}
+
+/// Explicit `subtype` span inside `input` (valid when default, prefix, and norm flags are clear).
+@inline(always)
+pub fn DataUrlView.subtype_span(v: DataUrlView) -> Span {
+    if (v.flags & (FLAG_DEFAULT_MIME | FLAG_PREFIX_TEXT_PLAIN | FLAG_HEADER_NEEDS_NORM)) != 0u8 {
+        return Span.empty()
+    }
+    let s: u64 = v.mime_raw.start + v.type_len.to_u64() + 1u64
+    Span.new(s, s + v.subtype_len.to_u64())
+}
+
+/// Raw `;`-separated parameters span inside `input` (valid when default and norm flags are clear).
+@inline(always)
+pub fn DataUrlView.params_span(v: DataUrlView) -> Span {
+    if (v.flags & (FLAG_DEFAULT_MIME | FLAG_HEADER_NEEDS_NORM)) != 0u8 {
+        return Span.empty()
+    }
+    let s: u64 = v.mime_raw.start + v.params_off.to_u64()
+    if s < v.mime_raw.end { Span.new(s, v.mime_raw.end) } else { Span.empty() }
+}
+
+/// Result of zero-allocation body decoding via [[decode_body_into]].
+@derive(Copy, Eq, Show)
+pub struct DecodeReport {
+    /// Number of decoded body bytes written into the caller's output slice.
+    pub written: u64,
+    /// Span of the raw fragment identifier (after `#`, before trailing C0/space trim)
+    /// in the original input slice, if a `#` fragment was present.
+    pub fragment: Option<Span>,
+}
+
+/// Owned URL fragment identifier (the raw substring after `#`).
+@derive(Eq, Show)
+pub struct FragmentIdentifier {
+    pub raw: str,
+}
+
+/// Construct a [[FragmentIdentifier]] from its raw string after `#`.
+pub fn FragmentIdentifier.new(raw: str) -> FragmentIdentifier {
+    FragmentIdentifier { raw: raw.clone() }
+}
+
+/// Borrow the raw un-normalized fragment bytes after `#`.
+@inline(always)
+pub fn FragmentIdentifier.as_raw(f: FragmentIdentifier) -> view str {
+    f.raw
+}
+
+/// Owned parsed `data:` URL matching `data-url 0.3.2`'s `DataUrl`.
+@derive(Eq, Show)
+pub struct DataUrl {
+    pub mime: Mime,
+    pub base64: bool,
+    pub encoded_body_plus_fragment: str,
+}
+
+/// Borrow the parsed [[Mime]] type of `u`.
+@inline(always)
+pub fn DataUrl.mime_type(u: DataUrl) -> view Mime {
+    u.mime
+}
+
+/// Returns `true` if `u`'s body is base64-encoded.
+@inline(always)
+pub fn DataUrl.is_base64(u: DataUrl) -> bool {
+    u.base64
+}

@@ -1,0 +1,989 @@
+/// WHATWG Fetch Standard `data:` URL processor (`<https://fetch.spec.whatwg.org/#data-url-processor>`)
+/// with zero-allocation `DataUrlView`, SIMD body decoding (`decode_body_into`),
+/// fragment percent-encoding, and ergonomic owned `DataUrl` API matching `data-url 0.3.2`.
+namespace data_url
+
+// ---------------------------------------------------------------------------
+// Exact SIMD Nibble Tables & Fragment Classification LUT
+// ---------------------------------------------------------------------------
+
+/// Exact nibble table for non-base64 body stops: `'\t' (0x09)`, `'\n' (0x0A)`,
+/// `'\r' (0x0D)`, `'#' (0x23)`, `'%' (0x25)`. Zero false positives across `0..=255`.
+priv const BODY_STOP_LO: [u8; 16] = [0u8, 0u8, 0u8, 2u8, 0u8, 2u8, 0u8, 0u8, 0u8, 1u8, 1u8, 0u8, 0u8, 1u8, 0u8, 0u8]
+priv const BODY_STOP_HI: [u8; 16] = [1u8, 0u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+
+/// Exact nibble table for header normalization triggers: `0x00..=0x1F`, `'?' (0x3F)`,
+/// and `0x7F..=0xFF`. Zero false positives across `0..=255`.
+priv const HDR_NORM_LO: [u8; 16] = [1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 3u8]
+priv const HDR_NORM_HI: [u8; 16] = [1u8, 1u8, 0u8, 2u8, 0u8, 0u8, 0u8, 2u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8]
+
+/// 256-byte LUT for WHATWG fragment percent-encode set (`src/lib.rs:130-141`):
+/// - `0`: pass through verbatim
+/// - `1`: ignore (`'\t'`, `'\n'`, `'\r'`)
+/// - `2`: percent-encode uppercase (`0x00..=0x20` except tab/LF/CR, `"`, `<`, `>`, `` ` ``, `0x7F..=0xFF`)
+priv const FRAG_LUT: [u8; 256] = [
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 2, 2, 1, 2, 2,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    2, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+]
+
+priv const DEFAULT_TYPE_BYTES: [u8; 4] = [0x74u8, 0x65u8, 0x78u8, 0x74u8] // "text"
+priv const DEFAULT_SUBTYPE_BYTES: [u8; 5] = [0x70u8, 0x6Cu8, 0x61u8, 0x69u8, 0x6Eu8] // "plain"
+priv const DEFAULT_MIME_BYTES: [u8; 27] = [
+    0x74u8, 0x65u8, 0x78u8, 0x74u8, 0x2Fu8, 0x70u8, 0x6Cu8, 0x61u8, 0x69u8, 0x6Eu8,
+    0x3Bu8, 0x63u8, 0x68u8, 0x61u8, 0x72u8, 0x73u8, 0x65u8, 0x74u8, 0x3Du8, 0x55u8,
+    0x53u8, 0x2Du8, 0x41u8, 0x53u8, 0x43u8, 0x49u8, 0x49u8,
+] // "text/plain;charset=US-ASCII"
+
+// ---------------------------------------------------------------------------
+// Header Parsing Helpers (`pretend_parse_data_url`, `;base64`, normalization)
+// ---------------------------------------------------------------------------
+
+/// Slow path for matching `data:` scheme with interleaved ASCII tab/LF/CR.
+@cold
+priv fn match_data_scheme_slow(input: [u8], start: u64, end: u64) -> Option<u64> {
+    let target: [u8; 5] = [0x64u8, 0x61u8, 0x74u8, 0x61u8, 0x3Au8] // "data:"
+    let matched: u64 = 0u64
+    let i: u64 = start
+    while i < end && matched < 5u64 {
+        let b: u8 = input[i]
+        i += 1u64
+        if b == 0x09u8 || b == 0x0Au8 || b == 0x0Du8 {
+            continue
+        }
+        let want: u8 = target[matched]
+        let got: u8 = if matched < 4u64 { ascii_lower_byte(b) } else { b }
+        if got != want {
+            return .None
+        }
+        matched += 1u64
+    }
+    if matched == 5u64 { .Some(i) } else { .None }
+}
+
+/// Match `data:` URL scheme and trim leading/trailing C0 controls & space (`<= 0x20`).
+/// Parity with `pretend_parse_data_url` in `data-url 0.3.2`.
+@inline
+priv fn pretend_parse_data_url_bounds(input: [u8], start0: u64, end0: u64) -> Option<Span> {
+    let start: u64 = start0
+    let end: u64 = end0
+    // Trim leading C0 control or space (<= 0x20)
+    while start < end && input[start] <= 0x20u8 {
+        start += 1u64
+    }
+    if end - start < 5u64 {
+        return .None
+    }
+    // Fast path: contiguous ASCII "data:" (99.99% of inputs)
+    let after_colon: u64 = if ascii_lower_byte(input[start]) == 0x64u8
+        && ascii_lower_byte(input[start + 1u64]) == 0x61u8
+        && ascii_lower_byte(input[start + 2u64]) == 0x74u8
+        && ascii_lower_byte(input[start + 3u64]) == 0x61u8
+        && input[start + 4u64] == 0x3Au8
+    {
+        start + 5u64
+    } else {
+        match match_data_scheme_slow(input, start, end) {
+            .Some(pos) => pos,
+            .None => return .None,
+        }
+    }
+    // Trim trailing C0 control or space (<= 0x20)
+    while end > after_colon && input[end - 1u64] <= 0x20u8 {
+        end -= 1u64
+    }
+    .Some(Span.new(after_colon, end))
+}
+
+/// Slow path for `;base64` suffix removal when `\t`, `\n`, or `\r` occurs inside the suffix.
+@cold
+priv fn remove_base64_suffix_slow(input: [u8], start: u64, end: u64) -> Option<u64> {
+    let rev_target: [u8; 6] = [0x34u8, 0x36u8, 0x65u8, 0x73u8, 0x61u8, 0x62u8] // "46esab"
+    let matched: u64 = 0u64
+    let p: u64 = end
+    while p > start && matched < 6u64 {
+        p -= 1u64
+        let b: u8 = input[p]
+        if b == 0x09u8 || b == 0x0Au8 || b == 0x0Du8 {
+            continue
+        }
+        let want: u8 = rev_target[matched]
+        let got: u8 = if matched >= 2u64 { ascii_lower_byte(b) } else { b }
+        if got != want {
+            return .None
+        }
+        matched += 1u64
+    }
+    if matched < 6u64 {
+        return .None
+    }
+    // Skip any spaces / tab / LF / CR before "base64", then require ';'
+    while p > start {
+        p -= 1u64
+        let b: u8 = input[p]
+        if b == 0x20u8 || b == 0x09u8 || b == 0x0Au8 || b == 0x0Du8 {
+            continue
+        }
+        if b == 0x3Bu8 {
+            return .Some(p)
+        }
+        return .None
+    }
+    .None
+}
+
+/// Remove trailing `;[spaces]base64` (case-insensitive, ignoring `\t\n\r`) from
+/// an already HTTP-whitespace-trimmed header `input[start..end]`.
+/// Returns `.Some(new_end)` strictly before the `;` if present, else `.None`.
+@inline
+priv fn remove_base64_suffix_bounds(input: [u8], start: u64, end: u64) -> Option<u64> {
+    // Because trailing HTTP whitespace is already stripped, the last byte MUST be '4'.
+    if end <= start || input[end - 1u64] != 0x34u8 {
+        return .None
+    }
+    if end - start >= 7u64
+        && input[end - 2u64] == 0x36u8
+        && ascii_lower_byte(input[end - 3u64]) == 0x65u8
+        && ascii_lower_byte(input[end - 4u64]) == 0x73u8
+        && ascii_lower_byte(input[end - 5u64]) == 0x61u8
+        && ascii_lower_byte(input[end - 6u64]) == 0x62u8
+    {
+        let p: u64 = end - 6u64
+        while p > start && input[p - 1u64] == 0x20u8 {
+            p -= 1u64
+        }
+        if p > start && input[p - 1u64] == 0x3Bu8 {
+            return .Some(p - 1u64)
+        }
+        // Only fall through to slow path if tab/LF/CR could precede "base64"
+        if p > start && (input[p - 1u64] == 0x09u8 || input[p - 1u64] == 0x0Au8 || input[p - 1u64] == 0x0Du8) {
+            return remove_base64_suffix_slow(input, start, end)
+        }
+        return .None
+    }
+    remove_base64_suffix_slow(input, start, end)
+}
+
+/// Normalize a raw `data:` URL header `input[start..end]` per `data-url 0.3.2` `parse_header`
+/// into `out[0..]`: optionally prepends `"text/plain"`, drops `\t\n\r`, percent-encodes C0 /
+/// `0x7F..=0xFF`, and percent-encodes `' '`, `'"'`, `'<'`, `'>'` after `'?'`.
+priv fn normalize_header_into(
+    input: [u8],
+    start: u64,
+    end: u64,
+    prefix_text_plain: bool,
+    mut out: [u8],
+) -> u64 fails { BufferTooSmall } {
+    let wp: u64 = 0u64
+    let cap: u64 = out.len()
+    if prefix_text_plain {
+        if cap < 10u64 {
+            fail BufferTooSmall.new(10u64, cap)
+        }
+        // "text/plain"
+        out[0u64] = 0x74u8
+        out[1u64] = 0x65u8
+        out[2u64] = 0x78u8
+        out[3u64] = 0x74u8
+        out[4u64] = 0x2Fu8
+        out[5u64] = 0x70u8
+        out[6u64] = 0x6Cu8
+        out[7u64] = 0x61u8
+        out[8u64] = 0x69u8
+        out[9u64] = 0x6Eu8
+        wp = 10u64
+    }
+    let in_query: bool = false
+    let i: u64 = start
+    while i < end {
+        let b: u8 = input[i]
+        i += 1u64
+        if b == 0x09u8 || b == 0x0Au8 || b == 0x0Du8 {
+            continue
+        }
+        let encode: bool = b <= 0x1Fu8
+            || b >= 0x7Fu8
+            || (in_query && (b == 0x20u8 || b == 0x22u8 || b == 0x3Cu8 || b == 0x3Eu8))
+        if encode {
+            if wp + 3u64 > cap {
+                fail BufferTooSmall.new(wp + 3u64, cap)
+            }
+            out[wp] = 0x25u8
+            out[wp + 1u64] = HEX_UPPER[(b >> 4u8).to_u64()]
+            out[wp + 2u64] = HEX_UPPER[(b & 0x0Fu8).to_u64()]
+            wp += 3u64
+        } else {
+            if b == 0x3Fu8 {
+                in_query = true
+            }
+            if wp >= cap {
+                fail BufferTooSmall.new(wp + 1u64, cap)
+            }
+            out[wp] = b
+            wp += 1u64
+        }
+    }
+    wp
+}
+
+/// Normalize a raw `data:` URL header of arbitrary length into a `std.bytes.Bytes` buffer.
+priv fn normalize_header_bytes(
+    input: [u8],
+    start: u64,
+    end: u64,
+    prefix_text_plain: bool,
+) -> std.bytes.Bytes {
+    let extra: u64 = if prefix_text_plain { 10u64 } else { 0u64 }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity((end - start) + extra + 16u64)
+    if prefix_text_plain {
+        out.push_str("text/plain")
+    }
+    let in_query: bool = false
+    let i: u64 = start
+    while i < end {
+        let b: u8 = input[i]
+        i += 1u64
+        if b == 0x09u8 || b == 0x0Au8 || b == 0x0Du8 {
+            continue
+        }
+        let encode: bool = b <= 0x1Fu8
+            || b >= 0x7Fu8
+            || (in_query && (b == 0x20u8 || b == 0x22u8 || b == 0x3Cu8 || b == 0x3Eu8))
+        if encode {
+            out.push_byte(0x25u8)
+            out.push_byte(HEX_UPPER[(b >> 4u8).to_u64()])
+            out.push_byte(HEX_UPPER[(b & 0x0Fu8).to_u64()])
+        } else {
+            if b == 0x3Fu8 {
+                in_query = true
+            }
+            out.push_byte(b)
+        }
+    }
+    out
+}
+
+/// Cold zero-alloc helper for `data:` URL headers requiring URL normalization (`\t\n\r`, C0,
+/// non-ASCII `>= 0x7F`, or `?`). Keeps the hot `process_bytes_range` stack frame minimal.
+@cold
+priv fn process_normalized_header_view(
+    input: [u8],
+    mime_start: u64,
+    mime_end: u64,
+    body_span: Span,
+    prefix_text_plain: bool,
+    base_flags: u8,
+) -> DataUrlView {
+    let stack_buf: [u8; 1024] = [0u8; 1024]
+    let norm_res: Result<u64, BufferTooSmall> = try normalize_header_into(
+        input,
+        mime_start,
+        mime_end,
+        prefix_text_plain,
+        mut stack_buf,
+    )
+    if norm_res is .Ok(nlen) {
+        let mv_res: Result<MimeView, MimeParsingError> = try parse_mime_view_range(stack_buf, 0u64, nlen)
+        if mv_res is .Ok(mv) {
+            return DataUrlView {
+                mime_raw: Span.new(mime_start, mime_end),
+                body: body_span,
+                type_len: 0u32,
+                subtype_len: 0u32,
+                params_off: 0u32,
+                param_count_u32: mv.param_count.to_u32(),
+                flags: base_flags | FLAG_HEADER_NEEDS_NORM
+                    | (if prefix_text_plain { FLAG_PREFIX_TEXT_PLAIN } else { 0u8 }),
+            }
+        }
+    }
+    // Invalid MIME (or oversized normalized header): fallback to text/plain;charset=US-ASCII
+    DataUrlView {
+        mime_raw: Span.new(mime_start, mime_end),
+        body: body_span,
+        type_len: 0u32,
+        subtype_len: 0u32,
+        params_off: 0u32,
+        param_count_u32: 1u32,
+        flags: base_flags | FLAG_DEFAULT_MIME,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc `DataUrlView` Processing (`@budget(max_heap_allocs: 0)`)
+// ---------------------------------------------------------------------------
+
+/// Parse a `data:` URL in `input[start..end]` into a zero-allocation [[DataUrlView]].
+/// Performs zero heap allocations (`@budget(max_heap_allocs: 0)`).
+pub fn process_bytes_range(input: [u8], start: u64, end: u64) -> DataUrlView fails { DataUrlError } {
+    let .Some(after_span) = pretend_parse_data_url_bounds(input, start, end) else {
+        fail DataUrlError.NotADataUrl
+    }
+    let after_start: u64 = after_span.start
+    let after_end: u64 = after_span.end
+
+    // Find first ',' (0x2C) or '#' (0x23) before fragment
+    let delim: u64 = std.bytes.find_byte2(input, after_start, after_end, 0x2Cu8, 0x23u8)
+    if delim >= after_end || input[delim] != 0x2Cu8 {
+        fail DataUrlError.NoComma
+    }
+
+    let body_span: Span = Span.new(delim + 1u64, after_end)
+
+    // Trim leading & trailing HTTP whitespace on header [after_start..delim)
+    let h_start: u64 = after_start
+    let h_end: u64 = delim
+    while h_start < h_end && is_http_whitespace(input[h_start]) {
+        h_start += 1u64
+    }
+    while h_end > h_start && is_http_whitespace(input[h_end - 1u64]) {
+        h_end -= 1u64
+    }
+
+    let base_flags: u8 = 0u8
+    let m_end: u64 = h_end
+    if remove_base64_suffix_bounds(input, h_start, h_end) is .Some(stripped_end) {
+        base_flags = FLAG_BASE64
+        m_end = stripped_end
+    }
+
+    // Empty media type -> immediate default text/plain;charset=US-ASCII
+    if h_start >= m_end {
+        return DataUrlView {
+            mime_raw: Span.new(h_start, m_end),
+            body: body_span,
+            type_len: 0u32,
+            subtype_len: 0u32,
+            params_off: 0u32,
+            param_count_u32: 1u32,
+            flags: base_flags | FLAG_DEFAULT_MIME,
+        }
+    }
+
+    let prefix_text_plain: bool = input[h_start] == 0x3Bu8
+
+    // Check if header needs URL normalization (0x00..=0x1F, '?', 0x7F..=0xFF) or > u32 len
+    let norm_hit: u64 = std.bytes.find_stop_nibble(input, h_start, m_end, HDR_NORM_LO, HDR_NORM_HI)
+    if norm_hit < m_end || (m_end - h_start) > 0xFFFF_FFFFu64 {
+        return process_normalized_header_view(input, h_start, m_end, body_span, prefix_text_plain, base_flags)
+    }
+
+    // Fast path: header is pure printable ASCII without '?' (zero normalization!)
+    if prefix_text_plain {
+        let p_start: u64 = h_start + 1u64
+        let pcount: u64 = count_mime_params(input, p_start, m_end)
+        return DataUrlView {
+            mime_raw: Span.new(h_start, m_end),
+            body: body_span,
+            type_len: 0u32,
+            subtype_len: 0u32,
+            params_off: 1u32,
+            param_count_u32: pcount.to_u32(),
+            flags: base_flags | FLAG_PREFIX_TEXT_PLAIN,
+        }
+    }
+
+    let mv_res: Result<MimeView, MimeParsingError> = try parse_mime_view_range(input, h_start, m_end)
+    if mv_res is .Ok(mv) {
+        let flags: u8 = base_flags
+            | (if mv.type_has_upper { FLAG_TYPE_HAS_UPPER } else { 0u8 })
+            | (if mv.subtype_has_upper { FLAG_SUBTYPE_HAS_UPPER } else { 0u8 })
+        let tlen: u32 = (mv.type_span.end - mv.type_span.start).to_u32()
+        let slen: u32 = (mv.subtype_span.end - mv.subtype_span.start).to_u32()
+        let poff: u32 = (mv.params_span.start - h_start).to_u32()
+        return DataUrlView {
+            mime_raw: Span.new(h_start, m_end),
+            body: body_span,
+            type_len: tlen,
+            subtype_len: slen,
+            params_off: poff,
+            param_count_u32: mv.param_count.to_u32(),
+            flags,
+        }
+    }
+
+    // Fallback to text/plain;charset=US-ASCII
+    DataUrlView {
+        mime_raw: Span.new(h_start, m_end),
+        body: body_span,
+        type_len: 0u32,
+        subtype_len: 0u32,
+        params_off: 0u32,
+        param_count_u32: 1u32,
+        flags: base_flags | FLAG_DEFAULT_MIME,
+    }
+}
+
+/// Parse a `data:` URL from `input` into a zero-allocation [[DataUrlView]].
+@inline
+pub fn process_bytes(input: [u8]) -> DataUrlView fails { DataUrlError } {
+    process_bytes_range(input, 0u64, input.len())?
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc MIME Accessors on `DataUrlView`
+// ---------------------------------------------------------------------------
+
+/// Returns `true` if `v`'s MIME type is known to be `text/plain` without needing
+/// normalization (either fallback default `text/plain;charset=US-ASCII` or implicit `;...` prefix).
+@inline(always)
+pub fn DataUrlView.is_fast_text_plain(v: DataUrlView) -> bool {
+    (v.flags & (FLAG_DEFAULT_MIME | FLAG_PREFIX_TEXT_PLAIN)) != 0u8
+        && (v.flags & FLAG_HEADER_NEEDS_NORM) == 0u8
+}
+
+/// Zero-copy fast slice for the lowercased MIME `type` directly from `input`
+/// when `v` has an explicit, clean lowercase ASCII MIME header.
+/// Returns `.None` when `v.is_fast_text_plain()` (type is `"text"`), or when `type`
+/// has uppercase letters or header needed URL normalization (call [[DataUrlView.write_type]]).
+@inline(always)
+pub fn DataUrlView.fast_type_slice(v: DataUrlView, input: [u8]) -> Option<[u8]> {
+    if (v.flags & (FLAG_DEFAULT_MIME | FLAG_PREFIX_TEXT_PLAIN | FLAG_HEADER_NEEDS_NORM | FLAG_TYPE_HAS_UPPER)) == 0u8 {
+        let ts: u64 = v.mime_raw.start
+        return .Some(input[ts..ts + v.type_len.to_u64()])
+    }
+    .None
+}
+
+/// Zero-copy fast slice for the lowercased MIME `subtype` directly from `input`
+/// when `v` has an explicit, clean lowercase ASCII MIME header.
+/// Returns `.None` when `v.is_fast_text_plain()` (subtype is `"plain"`), or when `subtype`
+/// has uppercase letters or header needed URL normalization (call [[DataUrlView.write_subtype]]).
+@inline(always)
+pub fn DataUrlView.fast_subtype_slice(v: DataUrlView, input: [u8]) -> Option<[u8]> {
+    if (v.flags & (FLAG_DEFAULT_MIME | FLAG_PREFIX_TEXT_PLAIN | FLAG_HEADER_NEEDS_NORM | FLAG_SUBTYPE_HAS_UPPER)) == 0u8 {
+        let ss: u64 = v.mime_raw.start + v.type_len.to_u64() + 1u64
+        return .Some(input[ss..ss + v.subtype_len.to_u64()])
+    }
+    .None
+}
+
+/// Write the lowercased MIME `type` of `v` into `out[0..]`, returning bytes written.
+/// Zero heap allocations (`@budget(max_heap_allocs: 0)`).
+pub fn DataUrlView.write_type(v: DataUrlView, input: [u8], mut out: [u8]) -> u64 fails { BufferTooSmall } {
+    if (v.flags & (FLAG_DEFAULT_MIME | FLAG_PREFIX_TEXT_PLAIN)) != 0u8 {
+        return copy_raw_into(DEFAULT_TYPE_BYTES, 0u64, 4u64, mut out, 0u64)?
+    }
+    if (v.flags & FLAG_HEADER_NEEDS_NORM) == 0u8 {
+        let ts: u64 = v.mime_raw.start
+        let te: u64 = ts + v.type_len.to_u64()
+        if (v.flags & FLAG_TYPE_HAS_UPPER) == 0u8 {
+            return copy_raw_into(input, ts, te, mut out, 0u64)?
+        }
+        return copy_lower_into(input, ts, te, mut out, 0u64)?
+    }
+    let stack_buf: [u8; 1024] = [0u8; 1024]
+    let nlen: u64 = normalize_header_into(
+        input,
+        v.mime_raw.start,
+        v.mime_raw.end,
+        (v.flags & FLAG_PREFIX_TEXT_PLAIN) != 0u8,
+        mut stack_buf,
+    )?
+    let mv_res: Result<MimeView, MimeParsingError> = try parse_mime_view_range(stack_buf, 0u64, nlen)
+    if mv_res is .Ok(mv) {
+        return mv.write_type_lower(stack_buf, mut out)?
+    }
+    copy_raw_into(DEFAULT_TYPE_BYTES, 0u64, 4u64, mut out, 0u64)?
+}
+
+/// Write the lowercased MIME `subtype` of `v` into `out[0..]`, returning bytes written.
+/// Zero heap allocations (`@budget(max_heap_allocs: 0)`).
+pub fn DataUrlView.write_subtype(v: DataUrlView, input: [u8], mut out: [u8]) -> u64 fails { BufferTooSmall } {
+    if (v.flags & (FLAG_DEFAULT_MIME | FLAG_PREFIX_TEXT_PLAIN)) != 0u8 {
+        return copy_raw_into(DEFAULT_SUBTYPE_BYTES, 0u64, 5u64, mut out, 0u64)?
+    }
+    if (v.flags & FLAG_HEADER_NEEDS_NORM) == 0u8 {
+        let ss: u64 = v.mime_raw.start + v.type_len.to_u64() + 1u64
+        let se: u64 = ss + v.subtype_len.to_u64()
+        if (v.flags & FLAG_SUBTYPE_HAS_UPPER) == 0u8 {
+            return copy_raw_into(input, ss, se, mut out, 0u64)?
+        }
+        return copy_lower_into(input, ss, se, mut out, 0u64)?
+    }
+    let stack_buf: [u8; 1024] = [0u8; 1024]
+    let nlen: u64 = normalize_header_into(
+        input,
+        v.mime_raw.start,
+        v.mime_raw.end,
+        (v.flags & FLAG_PREFIX_TEXT_PLAIN) != 0u8,
+        mut stack_buf,
+    )?
+    let mv_res: Result<MimeView, MimeParsingError> = try parse_mime_view_range(stack_buf, 0u64, nlen)
+    if mv_res is .Ok(mv) {
+        return mv.write_subtype_lower(stack_buf, mut out)?
+    }
+    copy_raw_into(DEFAULT_SUBTYPE_BYTES, 0u64, 5u64, mut out, 0u64)?
+}
+
+/// Look up MIME parameter `name` (ASCII case-insensitive) on `v` and write its
+/// unescaped value into `out[0..]`, returning `.Some(bytes_written)` or `.None`.
+/// Zero heap allocations (`@budget(max_heap_allocs: 0)`).
+pub fn DataUrlView.get_parameter_into(
+    v: DataUrlView,
+    input: [u8],
+    name: [u8],
+    mut out: [u8],
+) -> Option<u64> fails { BufferTooSmall } {
+    if (v.flags & FLAG_DEFAULT_MIME) != 0u8 {
+        if std.bytes.eq_ignore_ascii_case(name, 0u64, name.len(), "charset") {
+            let n: u64 = copy_raw_into("US-ASCII", 0u64, 8u64, mut out, 0u64)?
+            return .Some(n)
+        }
+        return .None
+    }
+    if (v.flags & FLAG_HEADER_NEEDS_NORM) == 0u8 {
+        let ps: Span = v.params_span()
+        let cur: MimeParamCursor = MimeParamCursor {
+            pos: ps.start,
+            end: ps.end,
+            params_start: ps.start,
+            seen_mask: 0u64,
+            seen_count: 0u64,
+        }
+        while cur.next(input) is .Some(param) {
+            if eq_span_bytes_ignore_ascii_case(input, param.name, name) {
+                let n: u64 = write_param_value_into(input, param, mut out, 0u64)?
+                return .Some(n)
+            }
+        }
+        return .None
+    }
+    let stack_buf: [u8; 1024] = [0u8; 1024]
+    let nlen: u64 = normalize_header_into(
+        input,
+        v.mime_raw.start,
+        v.mime_raw.end,
+        (v.flags & FLAG_PREFIX_TEXT_PLAIN) != 0u8,
+        mut stack_buf,
+    )?
+    let mv_res: Result<MimeView, MimeParsingError> = try parse_mime_view_range(stack_buf, 0u64, nlen)
+    if mv_res is .Ok(mv) {
+        return mv.get_parameter_into(stack_buf, name, mut out)?
+    }
+    .None
+}
+
+/// Serialize `v`'s canonical WHATWG MIME string directly into `out[0..]` zero-alloc.
+pub fn DataUrlView.write_mime_serialized(
+    v: DataUrlView,
+    input: [u8],
+    mut out: [u8],
+) -> u64 fails { BufferTooSmall } {
+    if (v.flags & FLAG_DEFAULT_MIME) != 0u8 {
+        return copy_raw_into(DEFAULT_MIME_BYTES, 0u64, 27u64, mut out, 0u64)?
+    }
+    if (v.flags & FLAG_HEADER_NEEDS_NORM) == 0u8 {
+        let wp: u64 = 0u64
+        if (v.flags & FLAG_PREFIX_TEXT_PLAIN) != 0u8 {
+            wp = copy_raw_into("text/plain", 0u64, 10u64, mut out, 0u64)?
+        } else {
+            let ts: u64 = v.mime_raw.start
+            let te: u64 = ts + v.type_len.to_u64()
+            let ss: u64 = te + 1u64
+            let se: u64 = ss + v.subtype_len.to_u64()
+            wp = copy_lower_into(input, ts, te, mut out, 0u64)?
+            if wp >= out.len() {
+                fail BufferTooSmall.new(wp + 1u64, out.len())
+            }
+            out[wp] = 0x2Fu8
+            wp += 1u64
+            wp = copy_lower_into(input, ss, se, mut out, wp)?
+        }
+        let ps: Span = v.params_span()
+        let cur: MimeParamCursor = MimeParamCursor {
+            pos: ps.start,
+            end: ps.end,
+            params_start: ps.start,
+            seen_mask: 0u64,
+            seen_count: 0u64,
+        }
+        while cur.next(input) is .Some(param) {
+            if wp >= out.len() {
+                fail BufferTooSmall.new(wp + 1u64, out.len())
+            }
+            out[wp] = 0x3Bu8
+            wp += 1u64
+            wp = copy_lower_into(input, param.name.start, param.name.end, mut out, wp)?
+            if wp >= out.len() {
+                fail BufferTooSmall.new(wp + 1u64, out.len())
+            }
+            out[wp] = 0x3Du8
+            wp += 1u64
+            wp = write_serialized_param_span_into(input, param, mut out, wp)?
+        }
+        return wp
+    }
+    let stack_buf: [u8; 1024] = [0u8; 1024]
+    let nlen: u64 = normalize_header_into(
+        input,
+        v.mime_raw.start,
+        v.mime_raw.end,
+        (v.flags & FLAG_PREFIX_TEXT_PLAIN) != 0u8,
+        mut stack_buf,
+    )?
+    let mv_res: Result<MimeView, MimeParsingError> = try parse_mime_view_range(stack_buf, 0u64, nlen)
+    if mv_res is .Ok(mv) {
+        return mv.format_into(stack_buf, mut out)?
+    }
+    copy_raw_into(DEFAULT_MIME_BYTES, 0u64, 27u64, mut out, 0u64)?
+}
+
+/// Materialize an owned [[Mime]] from `v` and its backing `input` slice.
+pub fn DataUrlView.to_mime(v: DataUrlView, input: [u8]) -> Mime {
+    if (v.flags & FLAG_DEFAULT_MIME) != 0u8 {
+        return Mime.default_data_url()
+    }
+    if (v.flags & FLAG_HEADER_NEEDS_NORM) == 0u8 {
+        let ts: u64 = v.mime_raw.start
+        let te: u64 = ts + v.type_len.to_u64()
+        let ss: u64 = te + 1u64
+        let se: u64 = ss + v.subtype_len.to_u64()
+        let type_s: str = if (v.flags & FLAG_PREFIX_TEXT_PLAIN) != 0u8 {
+            "text"
+        } else {
+            lower_ascii_str(input, ts, te)
+        }
+        let sub_s: str = if (v.flags & FLAG_PREFIX_TEXT_PLAIN) != 0u8 {
+            "plain"
+        } else {
+            lower_ascii_str(input, ss, se)
+        }
+        let ps: Span = v.params_span()
+        let params: Vec<MimeParam> = Vec.with_capacity(v.param_count())
+        let cur: MimeParamCursor = MimeParamCursor {
+            pos: ps.start,
+            end: ps.end,
+            params_start: ps.start,
+            seen_mask: 0u64,
+            seen_count: 0u64,
+        }
+        while cur.next(input) is .Some(param) {
+            let pname: str = lower_ascii_str(input, param.name.start, param.name.end)
+            let pval: str = unescape_param_value_str(input, param)
+            params.push(MimeParam { name: move pname, value: move pval })
+        }
+        return Mime {
+            type_: move type_s,
+            subtype: move sub_s,
+            parameters: move params,
+        }
+    }
+    // Arbitrary-length normalized header
+    let norm: std.bytes.Bytes = normalize_header_bytes(
+        input,
+        v.mime_raw.start,
+        v.mime_raw.end,
+        (v.flags & FLAG_PREFIX_TEXT_PLAIN) != 0u8,
+    )
+    let sl: [u8] = norm.view_of()
+    let mv_res: Result<MimeView, MimeParsingError> = try parse_mime_view_range(sl, 0u64, sl.len())
+    if mv_res is .Ok(mv) {
+        return mv.to_owned(sl)
+    }
+    Mime.default_data_url()
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Body & Fragment Decoding (`@budget(max_heap_allocs: 0)`)
+// ---------------------------------------------------------------------------
+
+/// Safe upper bound on the number of decoded body bytes for `v`.
+@inline(always)
+pub fn decode_body_max_len(v: DataUrlView) -> u64 {
+    let blen: u64 = v.body.len()
+    if v.is_base64() {
+        forgiving_base64_max_decoded_len(blen)
+    } else {
+        blen
+    }
+}
+
+/// SIMD-accelerated percent-decoding + `\t\n\r` stripping + `#fragment` stopping
+/// directly into `out[0..]` with zero heap allocations.
+pub fn decode_data_url_percent_into(
+    input: [u8],
+    start: u64,
+    end: u64,
+    mut out: [u8],
+) -> DecodeReport fails { BufferTooSmall } {
+    let i: u64 = start
+    let wp: u64 = 0u64
+    let cap: u64 = out.len()
+
+    while i < end {
+        let hit: u64 = std.bytes.find_stop_nibble(input, i, end, BODY_STOP_LO, BODY_STOP_HI)
+        if hit > i {
+            wp = copy_raw_into(input, i, hit, mut out, wp)?
+        }
+        if hit >= end {
+            return DecodeReport { written: wp, fragment: .None }
+        }
+        let b: u8 = input[hit]
+        if b == 0x25u8 {
+            // '%' escape: decode iff followed by 2 ASCII hex digits
+            if hit + 2u64 < end {
+                let hi: u8 = std.enc.HEX_VALUES[input[hit + 1u64].to_u64()]
+                let lo: u8 = std.enc.HEX_VALUES[input[hit + 2u64].to_u64()]
+                if (hi | lo) < 16u8 {
+                    if wp >= cap {
+                        fail BufferTooSmall.new(wp + 1u64, cap)
+                    }
+                    out[wp] = (hi << 4u8) | lo
+                    wp += 1u64
+                    i = hit + 3u64
+                    continue
+                }
+            }
+            if wp >= cap {
+                fail BufferTooSmall.new(wp + 1u64, cap)
+            }
+            out[wp] = 0x25u8
+            wp += 1u64
+            i = hit + 1u64
+        } else if b == 0x23u8 {
+            // '#' starts fragment identifier
+            return DecodeReport {
+                written: wp,
+                fragment: .Some(Span.new(hit + 1u64, end)),
+            }
+        } else {
+            // Ignore '\t' | '\n' | '\r'
+            i = hit + 1u64
+        }
+    }
+    DecodeReport { written: wp, fragment: .None }
+}
+
+/// Decode the body of a [[DataUrlView]] directly into caller buffer `out[0..]`
+/// with zero heap allocations (`@budget(max_heap_allocs: 0)`).
+/// Returns [[DecodeReport]] containing `written` byte count and optional raw `#fragment` span.
+@inline
+pub fn decode_body_into(
+    v: DataUrlView,
+    input: [u8],
+    mut out: [u8],
+) -> DecodeReport fails { InvalidBase64, BufferTooSmall } {
+    if v.is_base64() {
+        decode_data_url_base64_into(input, v.body.start, v.body.end, mut out)?
+    } else {
+        decode_data_url_percent_into(input, v.body.start, v.body.end, mut out)?
+    }
+}
+
+/// Percent-encode a raw fragment byte slice (after `#`) per WHATWG URL fragment
+/// percent-encode set directly into `out[0..]` with zero heap allocations.
+pub fn encode_fragment_into(raw_frag: [u8], mut out: [u8]) -> u64 fails { BufferTooSmall } {
+    let n: u64 = raw_frag.len()
+    let cap: u64 = out.len()
+    let wp: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = raw_frag[i]
+        let cls: u8 = FRAG_LUT[b.to_u64()]
+        if cls == 0u8 {
+            if wp >= cap {
+                fail BufferTooSmall.new(wp + 1u64, cap)
+            }
+            out[wp] = b
+            wp += 1u64
+        } else if cls == 2u8 {
+            if wp + 3u64 > cap {
+                fail BufferTooSmall.new(wp + 3u64, cap)
+            }
+            out[wp] = 0x25u8
+            out[wp + 1u64] = HEX_UPPER[(b >> 4u8).to_u64()]
+            out[wp + 2u64] = HEX_UPPER[(b & 0x0Fu8).to_u64()]
+            wp += 3u64
+        }
+        i += 1u64
+    }
+    wp
+}
+
+/// Percent-encode `f` per WHATWG URL fragment percent-encode set into `out[0..]` zero-alloc.
+@inline
+pub fn FragmentIdentifier.encode_into(f: FragmentIdentifier, mut out: [u8]) -> u64 fails { BufferTooSmall } {
+    encode_fragment_into(f.raw, mut out)?
+}
+
+/// Return the percent-encoded fragment string matching `FragmentIdentifier::to_percent_encoded`
+/// in `data-url 0.3.2`.
+pub fn FragmentIdentifier.to_percent_encoded(f: FragmentIdentifier) -> str {
+    let raw: [u8] = f.raw
+    let n: u64 = raw.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = raw[i]
+        let cls: u8 = FRAG_LUT[b.to_u64()]
+        if cls == 0u8 {
+            out.push_byte(b)
+        } else if cls == 2u8 {
+            out.push_byte(0x25u8)
+            out.push_byte(HEX_UPPER[(b >> 4u8).to_u64()])
+            out.push_byte(HEX_UPPER[(b & 0x0Fu8).to_u64()])
+        }
+        i += 1u64
+    }
+    out.into_str() ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// Ergonomic Owned `DataUrl` API (Full Parity with `data-url 0.3.2`)
+// ---------------------------------------------------------------------------
+
+/// Process a `data:` URL string into an owned [[DataUrl]].
+pub fn DataUrl.process(input: str) -> DataUrl fails { DataUrlError } {
+    let raw: [u8] = input
+    let view: DataUrlView = process_bytes_range(raw, 0u64, raw.len())?
+    let mime: Mime = view.to_mime(raw)
+    let body_str: str = input[view.body.start..view.body.end].clone()
+    DataUrl {
+        mime: move mime,
+        base64: view.is_base64(),
+        encoded_body_plus_fragment: move body_str,
+    }
+}
+
+/// Decode `u`'s body into an owned `Vec<u8>` and return any `#fragment` identifier.
+/// Matches `DataUrl::decode_to_vec` in `data-url 0.3.2`.
+pub fn DataUrl.decode_with_fragment(
+    u: DataUrl,
+) -> (Vec<u8>, Option<FragmentIdentifier>) fails { InvalidBase64 } {
+    let raw: [u8] = u.encoded_body_plus_fragment
+    let n: u64 = raw.len()
+    let cap: u64 = if u.base64 {
+        forgiving_base64_max_decoded_len(n) + 4u64
+    } else {
+        n
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(cap)
+    let rep: DecodeReport = {
+        let dst: [u8] = out.slice_mut(0u64, cap)
+        if u.base64 {
+            decode_data_url_base64_into(raw, 0u64, n, mut dst) catch {
+                InvalidBase64 { kind } => fail InvalidBase64 { kind },
+                BufferTooSmall { .. } => DecodeReport { written: 0u64, fragment: .None },
+            }
+        } else {
+            decode_data_url_percent_into(raw, 0u64, n, mut dst) catch {
+                BufferTooSmall { .. } => DecodeReport { written: 0u64, fragment: .None },
+            }
+        }
+    }
+    out.truncate(rep.written)
+    let frag: Option<FragmentIdentifier> = if rep.fragment is .Some(fspan) {
+        .Some(FragmentIdentifier {
+            raw: u.encoded_body_plus_fragment[fspan.start..fspan.end].clone(),
+        })
+    } else {
+        .None
+    }
+    (std.bytes.Bytes.into_vec(move out), move frag)
+}
+
+/// Decode `u`'s body into an owned `Vec<u8>`, discarding any fragment identifier.
+pub fn DataUrl.decode_to_vec(u: DataUrl) -> Vec<u8> fails { InvalidBase64 } {
+    let (body, _) = u.decode_with_fragment()?
+    move body
+}
+
+/// Streaming-decode `u`'s body by invoking `write_bytes` with chunks of decoded bytes,
+/// returning any `#fragment` identifier. Matches `DataUrl::decode` in `data-url 0.3.2`.
+pub fn DataUrl.decode<E>(
+    u: DataUrl,
+    write_bytes: ([u8]) -> () fails E,
+) -> Option<FragmentIdentifier> fails { InvalidBase64, E } {
+    let raw: [u8] = u.encoded_body_plus_fragment
+    let n: u64 = raw.len()
+    if !u.base64 {
+        let i: u64 = 0u64
+        let one: [u8; 1] = [0u8; 1]
+        while i < n {
+            let hit: u64 = std.bytes.find_stop_nibble(raw, i, n, BODY_STOP_LO, BODY_STOP_HI)
+            if hit > i {
+                write_bytes(raw[i..hit])?
+            }
+            if hit >= n {
+                return .None
+            }
+            let b: u8 = raw[hit]
+            if b == 0x25u8 {
+                if hit + 2u64 < n {
+                    let hi: u8 = std.enc.HEX_VALUES[raw[hit + 1u64].to_u64()]
+                    let lo: u8 = std.enc.HEX_VALUES[raw[hit + 2u64].to_u64()]
+                    if (hi | lo) < 16u8 {
+                        one[0u64] = (hi << 4u8) | lo
+                        write_bytes(one)?
+                        i = hit + 3u64
+                        continue
+                    }
+                }
+                one[0u64] = 0x25u8
+                write_bytes(one)?
+                i = hit + 1u64
+            } else if b == 0x23u8 {
+                return .Some(FragmentIdentifier {
+                    raw: u.encoded_body_plus_fragment[hit + 1u64..n].clone(),
+                })
+            } else {
+                i = hit + 1u64
+            }
+        }
+        return .None
+    }
+
+    // Streaming base64 composed over percent-decoding
+    let dec: Base64Decoder = Base64Decoder.new()
+    let i: u64 = 0u64
+    let one: [u8; 1] = [0u8; 1]
+    let frag: Option<FragmentIdentifier> = .None
+    while i < n {
+        let hit: u64 = std.bytes.find_stop_nibble(raw, i, n, BODY_STOP_LO, BODY_STOP_HI)
+        if hit > i {
+            dec.feed_cb<E>(raw[i..hit], write_bytes)?
+        }
+        if hit >= n {
+            break
+        }
+        let b: u8 = raw[hit]
+        if b == 0x25u8 {
+            if hit + 2u64 < n {
+                let hi: u8 = std.enc.HEX_VALUES[raw[hit + 1u64].to_u64()]
+                let lo: u8 = std.enc.HEX_VALUES[raw[hit + 2u64].to_u64()]
+                if (hi | lo) < 16u8 {
+                    one[0u64] = (hi << 4u8) | lo
+                    dec.feed_cb<E>(one, write_bytes)?
+                    i = hit + 3u64
+                    continue
+                }
+            }
+            one[0u64] = 0x25u8
+            dec.feed_cb<E>(one, write_bytes)?
+            i = hit + 1u64
+        } else if b == 0x23u8 {
+            frag = .Some(FragmentIdentifier {
+                raw: u.encoded_body_plus_fragment[hit + 1u64..n].clone(),
+            })
+            break
+        } else {
+            i = hit + 1u64
+        }
+    }
+    dec.finish_cb<E>(write_bytes)?
+    move frag
+}

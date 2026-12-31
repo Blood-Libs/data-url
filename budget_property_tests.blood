@@ -1,0 +1,474 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs, `std.Tape` property tests,
+/// and zero-trap fuzzing suites for `data_url`.
+namespace data_url
+
+// ---------------------------------------------------------------------------
+// 1. `@budget(max_heap_allocs: 0)` Zero-Allocation Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_process_and_decode_all_modes() -> u64 fails { DataUrlError, InvalidBase64, BufferTooSmall } {
+    let out: [u8; 256] = [0u8; 256]
+    let total: u64 = 0u64
+
+    // 1. Clean SIMD base64 (> 64 bytes -> hits 2x32B AVX2/SIMD128 path!)
+    let u1: str = "data:application/octet-stream;base64,ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/#s1"
+    let v1: DataUrlView = process_bytes(u1)?
+    let r1: DecodeReport = decode_body_into(v1, u1, mut out)?
+    assert r1.written == 96u64
+    assert r1.fragment is .Some(f1) && std.bytes.eq(f1.slice(u1), "s1")
+    total += r1.written
+
+    // 2. Line-wrapped base64 + percent-encoded whitespace/padding ("HelloWorld" = "SGVsbG9Xb3JsZA==")
+    let u2: str = "data:text/plain;charset=utf-8;base64,SGVs\r\nbG9X%20%0Cb3JsZA%3D%3D#s2"
+    let v2: DataUrlView = process_bytes(u2)?
+    let r2: DecodeReport = decode_body_into(v2, u2, mut out)?
+    assert r2.written == 10u64
+    assert std.bytes.eq(out[0u64..10u64], "HelloWorld")
+    total += r2.written
+
+    // 3. Percent-encoded body with SIMD nibble scanning + tab/LF/CR stripping
+    let u3: str = "data:text/html;charset=utf-8,<html><body>0123456789abcdef0123456789abcdef%20ok\r\n</body></html>#top"
+    let v3: DataUrlView = process_bytes(u3)?
+    let r3: DecodeReport = decode_body_into(v3, u3, mut out)?
+    assert r3.written == 61u64
+    total += r3.written
+
+    // 4. Default MIME + empty body
+    let v4: DataUrlView = process_bytes("data:,")?
+    let r4: DecodeReport = decode_body_into(v4, "data:,", mut out)?
+    assert v4.is_default_mime() && v4.param_count() == 1u64 && r4.written == 0u64
+
+    // 5. Error paths must also allocate zero heap bytes
+    let errs: u64 = 0u64
+    if (try process_bytes("http://example.com")).is_err() { errs += 1u64 }
+    if (try process_bytes("data:text/plain#no-comma")).is_err() { errs += 1u64 }
+    let vb1: DataUrlView = process_bytes("data:;base64,ab!d")?
+    let o1: Option<DecodeReport> = try decode_data_url_base64_into("data:;base64,ab!d", vb1.body.start, vb1.body.end, mut out)
+    if o1.is_none() { errs += 1u64 }
+    let vb2: DataUrlView = process_bytes("data:;base64,ab=c")?
+    let o2: Option<DecodeReport> = try decode_data_url_base64_into("data:;base64,ab=c", vb2.body.start, vb2.body.end, mut out)
+    if o2.is_none() { errs += 1u64 }
+    let vb3: DataUrlView = process_bytes("data:;base64,a")?
+    let o3: Option<DecodeReport> = try decode_data_url_base64_into("data:;base64,a", vb3.body.start, vb3.body.end, mut out)
+    if o3.is_none() { errs += 1u64 }
+    let vb4: DataUrlView = process_bytes("data:;base64,ab=")?
+    let o4: Option<DecodeReport> = try decode_data_url_base64_into("data:;base64,ab=", vb4.body.start, vb4.body.end, mut out)
+    if o4.is_none() { errs += 1u64 }
+    assert errs == 6u64
+    total + errs
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_forgiving_base64() -> u64 fails { InvalidBase64, BufferTooSmall } {
+    let out: [u8; 256] = [0u8; 256]
+    let acc: u64 = 0u64
+    acc += forgiving_base64_decode_into("", mut out)?
+    acc += forgiving_base64_decode_into("ab", mut out)?
+    acc += forgiving_base64_decode_into("abc=", mut out)?
+    acc += forgiving_base64_decode_into("ab\t\n\u{000C}\r =\t\n\u{000C}\r =", mut out)?
+    acc += forgiving_base64_decode_into(
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/",
+        mut out,
+    )?
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_mime_view_and_cursor() -> u64 fails { MimeParsingError, BufferTooSmall } {
+    let s: str = "TEXT/HTML; charset=\"utf-8\"; note=\"a;b\\\"c\"; charset=dup; x=1"
+    let mv: MimeView = parse_mime_view(s)?
+    assert mv.param_count == 3u64
+    assert mv.matches_bytes(s, "text", "html")
+
+    let out: [u8; 128] = [0u8; 128]
+    let lt: u64 = mv.write_type_lower(s, mut out)?
+    assert std.bytes.eq(out[0u64..lt], "text")
+    let ls: u64 = mv.write_subtype_lower(s, mut out)?
+    assert std.bytes.eq(out[0u64..ls], "html")
+
+    let pnote: Option<u64> = mv.get_parameter_into(s, "NOTE", mut out)?
+    assert pnote is .Some(ln) && std.bytes.eq(out[0u64..ln], "a;b\"c")
+
+    let ser: u64 = mv.format_into(s, mut out)?
+    assert std.bytes.eq(out[0u64..ser], "text/html;charset=utf-8;note=\"a;b\\\"c\";x=1")
+    assert (try parse_mime_view("not-valid")).is_err()
+    ser + mv.param_count
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_view_mime_accessors_and_norm() -> u64 fails { DataUrlError, BufferTooSmall } {
+    let buf: [u8; 128] = [0u8; 128]
+    let acc: u64 = 0u64
+
+    let u1: str = "data:image/png;base64,AAAA"
+    let v1: DataUrlView = process_bytes(u1)?
+    assert v1.fast_type_slice(u1) is .Some(t1) && std.bytes.eq(t1, "image")
+    assert v1.fast_subtype_slice(u1) is .Some(s1) && std.bytes.eq(s1, "png")
+    acc += v1.write_mime_serialized(u1, mut buf)?
+
+    let u2: str = "data:text/plain\u{000C};charset=utf-8,X"
+    let v2: DataUrlView = process_bytes(u2)?
+    assert v2.header_needs_normalization()
+    let l2: u64 = v2.write_mime_serialized(u2, mut buf)?
+    assert std.bytes.eq(buf[0u64..l2], "text/plain%0c;charset=utf-8")
+    acc += l2
+
+    let u3: str = "data:†/†,X"
+    let v3: DataUrlView = process_bytes(u3)?
+    let l3: u64 = v3.write_mime_serialized(u3, mut buf)?
+    assert std.bytes.eq(buf[0u64..l3], "%e2%80%a0/%e2%80%a0")
+    acc + l3
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_encode_decode_pipeline() -> u64 fails { DataUrlError, InvalidBase64, BufferTooSmall } {
+    let payload: [u8; 20] = [
+        0u8, 1u8, 9u8, 10u8, 13u8, 32u8, 35u8, 37u8, 65u8, 66u8,
+        97u8, 98u8, 126u8, 127u8, 128u8, 195u8, 161u8, 240u8, 254u8, 255u8,
+    ]
+    let url_buf: [u8; 128] = [0u8; 128]
+    let dec_buf: [u8; 64] = [0u8; 64]
+    let frag_buf: [u8; 64] = [0u8; 64]
+
+    let n1: u64 = encode_data_url_base64_into("application/octet-stream", payload, mut url_buf)?
+    let v1: DataUrlView = process_bytes(url_buf[0u64..n1])?
+    let r1: DecodeReport = decode_body_into(v1, url_buf[0u64..n1], mut dec_buf)?
+    assert r1.written == 20u64 && std.bytes.eq(dec_buf[0u64..20u64], payload)
+
+    let n2: u64 = encode_data_url_percent_into("text/plain", payload, mut url_buf)?
+    let v2: DataUrlView = process_bytes(url_buf[0u64..n2])?
+    let r2: DecodeReport = decode_body_into(v2, url_buf[0u64..n2], mut dec_buf)?
+    assert r2.written == 20u64 && std.bytes.eq(dec_buf[0u64..20u64], payload)
+
+    let nf: u64 = encode_fragment_into("sec 1 <ok>\t\n", mut frag_buf)?
+    assert std.bytes.eq(frag_buf[0u64..nf], "sec%201%20%3Cok%3E")
+    n1 + n2 + nf
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_streaming_base64_decoder() -> u64 fails { InvalidBase64, BufferTooSmall } {
+    let dec: Base64Decoder = Base64Decoder.new()
+    let out: [u8; 64] = [0u8; 64]
+    let wp: u64 = 0u64
+    dec.feed_into("SGV", mut out, mut wp)?
+    dec.feed_into("sb\r\n", mut out, mut wp)?
+    dec.feed_into("G8sIFdv", mut out, mut wp)?
+    dec.feed_into("cmxkIQ==", mut out, mut wp)?
+    dec.finish_into(mut out, mut wp)?
+    assert wp == 13u64 && std.bytes.eq(out[0u64..13u64], "Hello, World!")
+    wp
+}
+
+test "budget_zero_alloc_process_and_decode_all_modes" {
+    assert proof_zero_alloc_process_and_decode_all_modes()? == 173u64
+}
+
+test "budget_zero_alloc_forgiving_base64" {
+    assert proof_zero_alloc_forgiving_base64()? == 100u64
+}
+
+test "budget_zero_alloc_mime_view_and_cursor" {
+    assert proof_zero_alloc_mime_view_and_cursor()? == 44u64
+}
+
+test "budget_zero_alloc_view_mime_accessors_and_norm" {
+    assert proof_zero_alloc_view_mime_accessors_and_norm()? > 40u64
+}
+
+test "budget_zero_alloc_encode_decode_pipeline" {
+    assert proof_zero_alloc_encode_decode_pipeline()? > 100u64
+}
+
+test "budget_zero_alloc_streaming_base64_decoder" {
+    assert proof_zero_alloc_streaming_base64_decoder()? == 13u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. `std.Tape` Property Tests
+// ---------------------------------------------------------------------------
+
+test "property_base64_encode_process_decode_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let len: u64 = t.pick(180u64)
+    let body: Vec<u8> = Vec.with_capacity(len)
+    let i: u64 = 0u64
+    while i < len {
+        body.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    let mimes: [str; 5] = [
+        "",
+        "text/plain",
+        "application/octet-stream",
+        "image/png;charset=utf-8",
+        "text/html;charset=\"utf-8\";x=1",
+    ]
+    let mime: str = mimes[t.pick(5u64)]
+    let url: str = encode_data_url_base64(mime, body.view_of())
+
+    let u: DataUrl = DataUrl.process(url)?
+    let (decoded, frag) = u.decode_with_fragment()?
+    assert frag.is_none()
+    assert std.bytes.eq(decoded.view_of(), body.view_of())
+
+    let v: DataUrlView = process_bytes(url)?
+    let out: [u8; 256] = [0u8; 256]
+    let rep: DecodeReport = decode_body_into(v, url, mut out)?
+    assert rep.written == len
+    assert rep.fragment.is_none()
+    assert std.bytes.eq(out[0u64..rep.written], body.view_of())
+}
+
+test "property_percent_encode_process_decode_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let len: u64 = t.pick(140u64)
+    let body: Vec<u8> = Vec.with_capacity(len)
+    let i: u64 = 0u64
+    while i < len {
+        body.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    let url: str = encode_data_url_percent("application/octet-stream", body.view_of())
+    let u: DataUrl = DataUrl.process(url)?
+    let (decoded, frag) = u.decode_with_fragment()?
+    assert frag.is_none()
+    assert std.bytes.eq(decoded.view_of(), body.view_of())
+
+    let v: DataUrlView = process_bytes(url)?
+    let out: [u8; 256] = [0u8; 256]
+    let rep: DecodeReport = decode_body_into(v, url, mut out)?
+    assert rep.written == len
+    assert std.bytes.eq(out[0u64..rep.written], body.view_of())
+}
+
+test "property_streaming_equals_oneshot_base64" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let len: u64 = t.pick(120u64)
+    let alphabet: [u8; 20] = [
+        0x41u8, 0x42u8, 0x5Au8, 0x61u8, 0x62u8, 0x7Au8, 0x30u8, 0x39u8,
+        0x2Bu8, 0x2Fu8, 0x3Du8, 0x20u8, 0x09u8, 0x0Au8, 0x0Cu8, 0x0Du8,
+        0x43u8, 0x44u8, 0x63u8, 0x21u8,
+    ]
+    let raw: Vec<u8> = Vec.with_capacity(len)
+    let i: u64 = 0u64
+    while i < len {
+        // 5% chance of invalid '!', 95% valid base64/ws/pad so both Ok and Err are well-exercised
+        let idx: u64 = if t.pick(20u64) == 0u64 { 19u64 } else { t.pick(19u64) }
+        raw.push(alphabet[idx])
+        i += 1u64
+    }
+    let sl: [u8] = raw.view_of()
+    let oneshot: Result<Vec<u8>, InvalidBase64> = try forgiving_base64_decode(sl)
+
+    // Decode via streaming Base64Decoder with random chunk widths 1..=19
+    let dec: Base64Decoder = Base64Decoder.new()
+    let streamed_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let streamed: Result<Vec<u8>, InvalidBase64> = try {
+        let pos: u64 = 0u64
+        while pos < len {
+            let step: u64 = 1u64 + t.pick(19u64)
+            let stop: u64 = if len - pos > step { pos + step } else { len }
+            dec.feed_bytes(sl[pos..stop], mut streamed_buf)?
+            pos = stop
+        }
+        dec.finish_bytes(mut streamed_buf)?
+        std.bytes.Bytes.into_vec(move streamed_buf)
+    }
+
+    match (oneshot, streamed) {
+        (.Ok(a), .Ok(b)) => assert std.bytes.eq(a.view_of(), b.view_of()),
+        (.Err(e1), .Err(e2)) => assert e1 == e2,
+        _ => assert false,
+    }
+}
+
+test "property_view_matches_owned_data_url_with_fragments" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let is_b64: bool = t.pick(2u64) == 0u64
+    let body_len: u64 = t.pick(96u64)
+    let body: Vec<u8> = Vec.with_capacity(body_len)
+    let i: u64 = 0u64
+    while i < body_len {
+        body.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    let headers: [str; 7] = [
+        "",
+        "text/plain",
+        "TEXT/HTML;CHARSET=UTF-8",
+        ";charset=utf-8",
+        "image/svg+xml;a=\"1;2\";b=3",
+        "text/plain\u{000C}",
+        "invalid_mime",
+    ]
+    let hdr: str = headers[t.pick(7u64)]
+    let has_frag: bool = t.pick(2u64) == 0u64
+    let frag_in: str = if has_frag { "sec 1<ok>" } else { "" }
+
+    let url: str = if is_b64 {
+        if has_frag {
+            encode_data_url_base64_with_fragment(hdr, body.view_of(), frag_in)
+        } else {
+            encode_data_url_base64(hdr, body.view_of())
+        }
+    } else {
+        if has_frag {
+            encode_data_url_percent_with_fragment(hdr, body.view_of(), frag_in)
+        } else {
+            encode_data_url_percent(hdr, body.view_of())
+        }
+    }
+
+    let owned: DataUrl = DataUrl.process(url)?
+    let (obody, ofrag) = owned.decode_with_fragment()?
+
+    let v: DataUrlView = process_bytes(url)?
+    let mime_buf: [u8; 256] = [0u8; 256]
+    let mlen: u64 = v.write_mime_serialized(url, mut mime_buf)?
+    assert std.bytes.eq(mime_buf[0u64..mlen], owned.mime_type().to_string())
+    assert v.param_count() == owned.mime_type().param_count()
+
+    let out: [u8; 256] = [0u8; 256]
+    let rep: DecodeReport = decode_body_into(v, url, mut out)?
+    assert std.bytes.eq(out[0u64..rep.written], obody.view_of())
+    assert std.bytes.eq(obody.view_of(), body.view_of())
+
+    match (ofrag, rep.fragment) {
+        (.Some(of), .Some(vf)) => {
+            let fbuf: [u8; 64] = [0u8; 64]
+            let flen: u64 = encode_fragment_into(vf.slice(url), mut fbuf)?
+            assert std.bytes.eq(fbuf[0u64..flen], of.to_percent_encoded())
+        },
+        (.None, .None) => (),
+        _ => assert false,
+    }
+}
+
+test "property_mime_serialization_idempotent" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let types: [str; 5] = ["text", "image", "application", "AUDIO", "x-custom"]
+    let subs: [str; 5] = ["plain", "html", "svg+xml", "VND.API+JSON", "octet-stream"]
+    let pvals: [str; 6] = ["utf-8", "US-ASCII", "a b", "x;y", "q\"w\\e", ""]
+    let tp: str = types[t.pick(5u64)]
+    let sb: str = subs[t.pick(5u64)]
+    let pv: str = pvals[t.pick(6u64)]
+    let raw: str = "$tp/$sb;charset=\"$pv\";v=1"
+    let m1: Mime = parse_mime(raw)?
+    let ser1: str = m1.to_string()
+    let m2: Mime = parse_mime(ser1)?
+    assert m2 == m1
+    assert m2.to_string() == ser1
+}
+
+// ---------------------------------------------------------------------------
+// 3. Zero-Trap Fuzz Suites (Arbitrary Byte Streams)
+// ---------------------------------------------------------------------------
+
+test "fuzz_arbitrary_bytes_data_url_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let len: u64 = t.pick(96u64)
+    let raw: Vec<u8> = Vec.with_capacity(len + 6u64)
+    // Half the time prepend "data:" so fuzzer stresses deep header/body/fragment paths
+    if t.pick(2u64) == 0u64 {
+        raw.push(0x64u8)
+        raw.push(0x61u8)
+        raw.push(0x74u8)
+        raw.push(0x61u8)
+        raw.push(0x3Au8)
+    }
+    let palette: [u8; 24] = [
+        0x2Cu8, 0x3Bu8, 0x3Du8, 0x2Fu8, 0x22u8, 0x5Cu8, 0x23u8, 0x25u8,
+        0x3Fu8, 0x20u8, 0x09u8, 0x0Au8, 0x0Cu8, 0x0Du8, 0x62u8, 0x61u8,
+        0x73u8, 0x65u8, 0x36u8, 0x34u8, 0x41u8, 0x30u8, 0x00u8, 0xFFu8,
+    ]
+    let i: u64 = 0u64
+    while i < len {
+        let b: u8 = if t.pick(3u64) == 0u64 {
+            t.pick(256u64).to_u8()
+        } else {
+            palette[t.pick(24u64)]
+        }
+        raw.push(b)
+        i += 1u64
+    }
+    let sl: [u8] = raw.view_of()
+    let vres: Result<DataUrlView, DataUrlError> = try process_bytes(sl)
+    assert sl.len() >= len
+    if vres is .Ok(v) {
+        let out: [u8; 256] = [0u8; 256]
+        let mime_buf: [u8; 512] = [0u8; 512]
+        let _ = try v.write_type(sl, mut mime_buf)
+        let _ = try v.write_subtype(sl, mut mime_buf)
+        let _ = try v.write_mime_serialized(sl, mut mime_buf)
+        let _ = try v.get_parameter_into(sl, "charset", mut mime_buf)
+        let _ = v.to_mime(sl)
+        let rep: DecodeReport = decode_body_into(v, sl, mut out) catch {
+            InvalidBase64 { .. } => DecodeReport { written: 0u64, fragment: .None },
+            BufferTooSmall { .. } => DecodeReport { written: 0u64, fragment: .None },
+        }
+        if rep.fragment is .Some(fs) {
+            let _ = try encode_fragment_into(fs.slice(sl), mut mime_buf)
+        }
+    }
+}
+
+test "fuzz_arbitrary_bytes_mime_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let len: u64 = t.pick(96u64)
+    let raw: Vec<u8> = Vec.with_capacity(len)
+    let palette: [u8; 20] = [
+        0x74u8, 0x2Fu8, 0x70u8, 0x3Bu8, 0x3Du8, 0x22u8, 0x5Cu8, 0x20u8,
+        0x09u8, 0x0Au8, 0x0Bu8, 0x0Cu8, 0x0Du8, 0x7Fu8, 0xC2u8, 0xC3u8,
+        0x80u8, 0xBFu8, 0x61u8, 0x41u8,
+    ]
+    let i: u64 = 0u64
+    while i < len {
+        let b: u8 = if t.pick(3u64) == 0u64 {
+            t.pick(256u64).to_u8()
+        } else {
+            palette[t.pick(20u64)]
+        }
+        raw.push(b)
+        i += 1u64
+    }
+    let sl: [u8] = raw.view_of()
+    let mres: Result<MimeView, MimeParsingError> = try parse_mime_view(sl)
+    assert sl.len() == len
+    if mres is .Ok(mv) {
+        let buf: [u8; 512] = [0u8; 512]
+        let _ = try mv.format_into(sl, mut buf)
+        let _ = try mv.get_parameter_into(sl, "a", mut buf)
+        let owned: Mime = mv.to_owned(sl)
+        assert owned.param_count() == mv.param_count
+    }
+}
+
+test "fuzz_arbitrary_bytes_base64_and_fragment_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let len: u64 = t.pick(128u64)
+    let raw: Vec<u8> = Vec.with_capacity(len)
+    let i: u64 = 0u64
+    while i < len {
+        raw.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    let sl: [u8] = raw.view_of()
+    let out: [u8; 256] = [0u8; 256]
+    let r1: Result<Vec<u8>, InvalidBase64> = try forgiving_base64_decode(sl)
+    let r2: Result<u64, InvalidBase64> = try {
+        let n: u64 = forgiving_base64_decode_into(sl, mut out) catch {
+            InvalidBase64 { kind } => fail InvalidBase64 { kind },
+            BufferTooSmall { .. } => 0u64,
+        }
+        n
+    }
+    match (r1, r2) {
+        (.Ok(v), .Ok(n)) => assert n == v.len() && std.bytes.eq(out[0u64..n], v.view_of()),
+        (.Err(e1), .Err(e2)) => assert e1 == e2,
+        _ => assert false,
+    }
+    let fbuf: [u8; 512] = [0u8; 512]
+    let fn_len: u64 = encode_fragment_into(sl, mut fbuf)?
+    assert fn_len <= len * 3u64
+}

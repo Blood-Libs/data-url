@@ -1,0 +1,907 @@
+/// WHATWG MIME Sniffing parser and serializer (`<https://mimesniff.spec.whatwg.org/#parse-a-mime-type>`)
+/// with zero-allocation `MimeView` + `MimeParamCursor` and owned `Mime` parity against `data-url 0.3.2`.
+namespace data_url
+
+// ---------------------------------------------------------------------------
+// 256-byte LUTs (zero branches per byte)
+// ---------------------------------------------------------------------------
+
+/// HTTP token code points per RFC 7230 / WHATWG MIME Sniffing Standard.
+/// Identical to `data-url 0.3.2` `IS_HTTP_TOKEN`.
+priv const IS_HTTP_TOKEN: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 1, 0, 1, 1, 1, 1, 1, 0, 0, 1, 1, 0, 1, 1, 0,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0,
+    0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 0, 1, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+/// Uppercase ASCII hexadecimal digits for percent-encoding.
+priv const HEX_UPPER: [u8; 16] = [
+    0x30u8, 0x31u8, 0x32u8, 0x33u8, 0x34u8, 0x35u8, 0x36u8, 0x37u8,
+    0x38u8, 0x39u8, 0x41u8, 0x42u8, 0x43u8, 0x44u8, 0x45u8, 0x46u8,
+]
+
+/// Returns `true` if `b` is HTTP whitespace (`' '`, `'\t'`, `'\n'`, `'\r'`).
+@inline(always)
+pub fn is_http_whitespace(b: u8) -> bool {
+    b == 0x20u8 || b == 0x09u8 || b == 0x0Au8 || b == 0x0Du8
+}
+
+/// Returns `true` if `b` is an HTTP token code point.
+@inline(always)
+pub fn is_http_token_byte(b: u8) -> bool {
+    IS_HTTP_TOKEN[b.to_u64()] != 0u8
+}
+
+/// ASCII lowercase fold (`A..=Z` -> `a..=z`).
+@inline(always)
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 0x41u8 && b <= 0x5Au8 { b + 0x20u8 } else { b }
+}
+
+/// Scan `b[start..end]` verifying every byte is an HTTP token byte and checking
+/// whether any uppercase ASCII byte (`A..=Z`) is present.
+/// Returns `0` if invalid, `1` if valid & already lowercase, `2` if valid & has uppercase.
+@inline
+priv fn scan_http_token(b: [u8], start: u64, end: u64) -> u8 {
+    if start >= end {
+        return 0u8
+    }
+    let has_upper: u8 = 0u8
+    let i: u64 = start
+    while i < end {
+        let ch: u8 = b[i]
+        if IS_HTTP_TOKEN[ch.to_u64()] == 0u8 {
+            return 0u8
+        }
+        if ch >= 0x41u8 && ch <= 0x5Au8 {
+            has_upper = 1u8
+        }
+        i += 1u64
+    }
+    1u8 + has_upper
+}
+
+/// Returns `true` if `b[start..end]` is non-empty and consists solely of HTTP token bytes.
+@inline
+pub fn only_http_token_bytes(b: [u8], start: u64, end: u64) -> bool {
+    if start >= end {
+        return false
+    }
+    let i: u64 = start
+    while i < end {
+        if IS_HTTP_TOKEN[b[i].to_u64()] == 0u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Check that every Unicode scalar value in UTF-8 slice `b[start..end]` is an
+/// HTTP quoted-string token code point: `\t`, `U+0020..=U+007E`, or `U+0080..=U+00FF`.
+@inline
+priv fn valid_param_value_bytes(b: [u8], start: u64, end: u64) -> bool {
+    let i: u64 = start
+    while i < end {
+        let ch: u8 = b[i]
+        if (ch >= 0x20u8 && ch <= 0x7Eu8) || ch == 0x09u8 {
+            i += 1u64
+        } else if (ch == 0xC2u8 || ch == 0xC3u8) && i + 1u64 < end && (b[i + 1u64] & 0xC0u8) == 0x80u8 {
+            i += 2u64
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+/// UTF-8 character byte length starting at `b[pos]` (clamped to `end - pos`, at least 1).
+@inline(always)
+priv fn utf8_step(b: [u8], pos: u64, end: u64) -> u64 {
+    let lead: u8 = b[pos]
+    let rem: u64 = end - pos
+    let step: u64 = if lead < 0x80u8 {
+        1u64
+    } else if (lead & 0xE0u8) == 0xC0u8 {
+        2u64
+    } else if (lead & 0xF0u8) == 0xE0u8 {
+        3u64
+    } else if (lead & 0xF8u8) == 0xF0u8 {
+        4u64
+    } else {
+        1u64
+    }
+    if step <= rem { step } else { rem }
+}
+
+/// Compare two byte spans `a` and `b` in `src` ASCII case-insensitively.
+@inline
+priv fn eq_span_ignore_ascii_case(src: [u8], a: Span, b: Span) -> bool {
+    let len_a: u64 = a.end - a.start
+    let len_b: u64 = b.end - b.start
+    if len_a != len_b {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < len_a {
+        if ascii_lower_byte(src[a.start + i]) != ascii_lower_byte(src[b.start + i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Compare span `a` in `src` against slice `lit` ASCII case-insensitively.
+@inline
+priv fn eq_span_bytes_ignore_ascii_case(src: [u8], a: Span, lit: [u8]) -> bool {
+    let len_a: u64 = a.end - a.start
+    if len_a != lit.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < len_a {
+        if ascii_lower_byte(src[a.start + i]) != ascii_lower_byte(lit[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Fast 6-bit bloom hash of an ASCII-lowercased parameter name span for O(1)
+/// zero-allocation duplicate detection across arbitrary parameter counts.
+@inline(always)
+@overflow(wrap)
+priv fn name_bloom_bit(src: [u8], s: Span) -> u64 {
+    let h: u64 = 0x9e37_79b9_7f4a_7c15u64
+    let i: u64 = s.start
+    while i < s.end {
+        h = (h ^ ascii_lower_byte(src[i]).to_u64()) * 0x1000_0000_01b3u64
+        i += 1u64
+    }
+    1u64 << ((h ^ (h >> 32u64)) & 63u64)
+}
+
+/// Copy `src[start..end]` to `out[at..]` lowercasing ASCII `A..=Z`.
+@inline
+priv fn copy_lower_into(src: [u8], start: u64, end: u64, mut out: [u8], at: u64) -> u64 fails { BufferTooSmall } {
+    let n: u64 = end - start
+    if at + n > out.len() {
+        fail BufferTooSmall.new(at + n, out.len())
+    }
+    let i: u64 = 0u64
+    while i < n {
+        out[at + i] = ascii_lower_byte(src[start + i])
+        i += 1u64
+    }
+    at + n
+}
+
+/// Copy `src[start..end]` verbatim into `out[at..]`.
+@inline
+priv fn copy_raw_into(src: [u8], start: u64, end: u64, mut out: [u8], at: u64) -> u64 fails { BufferTooSmall } {
+    let n: u64 = end - start
+    if at + n > out.len() {
+        fail BufferTooSmall.new(at + n, out.len())
+    }
+    if n == 0u64 {
+        return at
+    }
+    let i: u64 = 0u64
+    while n - i >= 16u64 {
+        let v: simd<u8, 16> = std.simd.u8x16.load(src, start + i)
+        std.simd.u8x16.store(v, mut out, at + i)
+        i += 16u64
+    }
+    while i < n {
+        out[at + i] = src[start + i]
+        i += 1u64
+    }
+    at + n
+}
+
+/// Internal step result for scanning one raw parameter piece in `src[pos..end]`.
+@derive(Copy)
+priv struct RawParamStep {
+    pub next_pos: u64,
+    pub valid: bool,
+    pub param: MimeParamSpan,
+}
+
+/// Scan the next `;`-delimited MIME parameter piece starting at `pos` inside `src[..end]`.
+/// Consumes quoted strings across semicolons even when the parameter name or value is invalid
+/// (matching WHATWG MIME Sniffing and `data-url 0.3.2` exact cursor advancement).
+@inline
+priv fn scan_one_param(src: [u8], pos0: u64, end: u64) -> RawParamStep {
+    let pos: u64 = pos0
+    while pos < end && is_http_whitespace(src[pos]) {
+        pos += 1u64
+    }
+    if pos >= end {
+        return RawParamStep {
+            next_pos: end,
+            valid: false,
+            param: MimeParamSpan { name: Span.empty(), value_raw: Span.empty(), is_quoted: false },
+        }
+    }
+    let name_start: u64 = pos
+    // Find first '=' (0x3D) or ';' (0x3B)
+    let sep: u64 = std.bytes.find_byte2(src, pos, end, 0x3Du8, 0x3Bu8)
+    if sep >= end {
+        return RawParamStep {
+            next_pos: end,
+            valid: false,
+            param: MimeParamSpan { name: Span.empty(), value_raw: Span.empty(), is_quoted: false },
+        }
+    }
+    if src[sep] == 0x3Bu8 {
+        return RawParamStep {
+            next_pos: sep + 1u64,
+            valid: false,
+            param: MimeParamSpan { name: Span.empty(), value_raw: Span.empty(), is_quoted: false },
+        }
+    }
+
+    let name_end: u64 = sep
+    let val_start: u64 = sep + 1u64
+    let name_ok: bool = only_http_token_bytes(src, name_start, name_end)
+
+    if val_start < end && src[val_start] == 0x22u8 {
+        // Quoted parameter value: scan until unescaped '"' or EOF.
+        let inner_start: u64 = val_start + 1u64
+        let q: u64 = inner_start
+        let inner_end: u64 = end
+        let val_ok: bool = true
+        while q < end {
+            let ch: u8 = src[q]
+            if ch == 0x22u8 {
+                inner_end = q
+                q += 1u64
+                break
+            }
+            if ch == 0x5Cu8 {
+                // Backslash escape: next char (or literal '\' at EOF) is part of value
+                if q + 1u64 < end {
+                    let esc: u8 = src[q + 1u64]
+                    if (esc >= 0x20u8 && esc <= 0x7Eu8) || esc == 0x09u8 {
+                        q += 2u64
+                    } else if (esc == 0xC2u8 || esc == 0xC3u8) && q + 2u64 < end && (src[q + 2u64] & 0xC0u8) == 0x80u8 {
+                        q += 3u64
+                    } else {
+                        val_ok = false
+                        q += 1u64 + utf8_step(src, q + 1u64, end)
+                    }
+                } else {
+                    q += 1u64
+                }
+            } else if (ch >= 0x20u8 && ch <= 0x7Eu8) || ch == 0x09u8 {
+                q += 1u64
+            } else if (ch == 0xC2u8 || ch == 0xC3u8) && q + 1u64 < end && (src[q + 1u64] & 0xC0u8) == 0x80u8 {
+                q += 2u64
+            } else {
+                val_ok = false
+                q += utf8_step(src, q, end)
+            }
+        }
+        // Discard any trailing characters after closing '"' up to next ';'
+        let next_semi: u64 = if q < end { std.bytes.find_byte(src, q, end, 0x3Bu8) } else { end }
+        let next_pos: u64 = if next_semi < end { next_semi + 1u64 } else { end }
+        return RawParamStep {
+            next_pos,
+            valid: name_ok && val_ok,
+            param: MimeParamSpan {
+                name: Span.new(name_start, name_end),
+                value_raw: Span.new(inner_start, inner_end),
+                is_quoted: true,
+            },
+        }
+    }
+
+    // Unquoted parameter value: ends at next ';' or EOF, trailing HTTP whitespace trimmed
+    let next_semi: u64 = std.bytes.find_byte(src, val_start, end, 0x3Bu8)
+    let val_end: u64 = next_semi
+    while val_end > val_start && is_http_whitespace(src[val_end - 1u64]) {
+        val_end -= 1u64
+    }
+    let next_pos: u64 = if next_semi < end { next_semi + 1u64 } else { end }
+    let valid: bool = name_ok && val_end > val_start && valid_param_value_bytes(src, val_start, val_end)
+    RawParamStep {
+        next_pos,
+        valid,
+        param: MimeParamSpan {
+            name: Span.new(name_start, name_end),
+            value_raw: Span.new(val_start, val_end),
+            is_quoted: false,
+        },
+    }
+}
+
+/// Check if a valid parameter with name matching `target` (ASCII case-insensitive)
+/// already appeared in `src[params_start..limit]`.
+priv fn param_name_seen_before(src: [u8], params_start: u64, limit: u64, target: Span) -> bool {
+    let p: u64 = params_start
+    while p < limit {
+        let step: RawParamStep = scan_one_param(src, p, limit)
+        if step.valid && eq_span_ignore_ascii_case(src, step.param.name, target) {
+            return true
+        }
+        if step.next_pos <= p {
+            break
+        }
+        p = step.next_pos
+    }
+    false
+}
+
+/// Advance a [[MimeParamCursor]] to the next valid, non-duplicate MIME parameter
+/// with zero heap allocations. First occurrence of a parameter name wins.
+pub fn MimeParamCursor.next(mut c: MimeParamCursor, src: [u8]) -> Option<MimeParamSpan> {
+    while c.pos < c.end {
+        let piece_start: u64 = c.pos
+        let step: RawParamStep = scan_one_param(src, piece_start, c.end)
+        c.pos = if step.next_pos > piece_start { step.next_pos } else { c.end }
+        if !step.valid {
+            continue
+        }
+        let bit: u64 = name_bloom_bit(src, step.param.name)
+        if c.seen_count > 0u64 && (c.seen_mask & bit) != 0u64 {
+            if param_name_seen_before(src, c.params_start, piece_start, step.param.name) {
+                continue
+            }
+        }
+        c.seen_mask = c.seen_mask | bit
+        c.seen_count += 1u64
+        return .Some(step.param)
+    }
+    .None
+}
+
+/// Write the unescaped value of a [[MimeParamSpan]] into `out[at..]` with zero
+/// heap allocations, returning the new write position.
+pub fn write_param_value_into(
+    src: [u8],
+    param: MimeParamSpan,
+    mut out: [u8],
+    at: u64,
+) -> u64 fails { BufferTooSmall } {
+    if !param.is_quoted {
+        return copy_raw_into(src, param.value_raw.start, param.value_raw.end, mut out, at)?
+    }
+    let q: u64 = param.value_raw.start
+    let end: u64 = param.value_raw.end
+    let wp: u64 = at
+    let cap: u64 = out.len()
+    while q < end {
+        let ch: u8 = src[q]
+        if ch == 0x5Cu8 {
+            if q + 1u64 < end {
+                let step: u64 = utf8_step(src, q + 1u64, end)
+                if wp + step > cap {
+                    fail BufferTooSmall.new(wp + step, cap)
+                }
+                let k: u64 = 0u64
+                while k < step {
+                    out[wp + k] = src[q + 1u64 + k]
+                    k += 1u64
+                }
+                wp += step
+                q += 1u64 + step
+            } else {
+                // Trailing '\' at EOF emits literal '\'
+                if wp >= cap {
+                    fail BufferTooSmall.new(wp + 1u64, cap)
+                }
+                out[wp] = 0x5Cu8
+                wp += 1u64
+                q += 1u64
+            }
+        } else {
+            if wp >= cap {
+                fail BufferTooSmall.new(wp + 1u64, cap)
+            }
+            out[wp] = ch
+            wp += 1u64
+            q += 1u64
+        }
+    }
+    wp
+}
+
+/// Count valid, deduplicated MIME parameters in `src[start..end]` zero-alloc.
+priv fn count_mime_params(src: [u8], start: u64, end: u64) -> u64 {
+    if start >= end {
+        return 0u64
+    }
+    let cur: MimeParamCursor = MimeParamCursor {
+        pos: start,
+        end,
+        params_start: start,
+        seen_mask: 0u64,
+        seen_count: 0u64,
+    }
+    while cur.next(src) is .Some(_) {}
+    cur.seen_count
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc MIME View Parsing
+// ---------------------------------------------------------------------------
+
+/// Parse a [[MimeView]] from `input[start..end]` with zero heap allocations.
+/// Matches WHATWG MIME Sniffing Standard (`parse-a-mime-type`) and `data-url 0.3.2`.
+pub fn parse_mime_view_range(input: [u8], start0: u64, end0: u64) -> MimeView fails { MimeParsingError } {
+    let start: u64 = start0
+    let end: u64 = end0
+    // Trim leading & trailing HTTP whitespace
+    while start < end && is_http_whitespace(input[start]) {
+        start += 1u64
+    }
+    while end > start && is_http_whitespace(input[end - 1u64]) {
+        end -= 1u64
+    }
+    if start >= end {
+        fail MimeParsingError.new(start)
+    }
+
+    let slash: u64 = std.bytes.find_byte(input, start, end, 0x2Fu8)
+    if slash >= end {
+        fail MimeParsingError.new(start)
+    }
+    let type_scan: u8 = scan_http_token(input, start, slash)
+    if type_scan == 0u8 {
+        fail MimeParsingError.new(start)
+    }
+
+    let sub_start: u64 = slash + 1u64
+    let semi: u64 = std.bytes.find_byte(input, sub_start, end, 0x3Bu8)
+    let sub_end: u64 = semi
+    while sub_end > sub_start && is_http_whitespace(input[sub_end - 1u64]) {
+        sub_end -= 1u64
+    }
+    let sub_scan: u8 = scan_http_token(input, sub_start, sub_end)
+    if sub_scan == 0u8 {
+        fail MimeParsingError.new(sub_start)
+    }
+
+    let params_start: u64 = if semi < end { semi + 1u64 } else { end }
+    let param_count: u64 = if params_start < end {
+        count_mime_params(input, params_start, end)
+    } else {
+        0u64
+    }
+
+    MimeView {
+        type_span: Span.new(start, slash),
+        subtype_span: Span.new(sub_start, sub_end),
+        params_span: Span.new(params_start, end),
+        param_count,
+        type_has_upper: type_scan == 2u8,
+        subtype_has_upper: sub_scan == 2u8,
+    }
+}
+
+/// Parse a [[MimeView]] from `input` with zero heap allocations.
+@inline
+pub fn parse_mime_view(input: [u8]) -> MimeView fails { MimeParsingError } {
+    parse_mime_view_range(input, 0u64, input.len())?
+}
+
+/// Write the ASCII-lowercased `type` of `v` into `out[0..]`, returning bytes written.
+pub fn MimeView.write_type_lower(v: MimeView, src: [u8], mut out: [u8]) -> u64 fails { BufferTooSmall } {
+    if !v.type_has_upper {
+        copy_raw_into(src, v.type_span.start, v.type_span.end, mut out, 0u64)?
+    } else {
+        copy_lower_into(src, v.type_span.start, v.type_span.end, mut out, 0u64)?
+    }
+}
+
+/// Write the ASCII-lowercased `subtype` of `v` into `out[0..]`, returning bytes written.
+pub fn MimeView.write_subtype_lower(v: MimeView, src: [u8], mut out: [u8]) -> u64 fails { BufferTooSmall } {
+    if !v.subtype_has_upper {
+        copy_raw_into(src, v.subtype_span.start, v.subtype_span.end, mut out, 0u64)?
+    } else {
+        copy_lower_into(src, v.subtype_span.start, v.subtype_span.end, mut out, 0u64)?
+    }
+}
+
+/// Return `true` if `v`'s `type` and `subtype` match `type_` and `subtype` (ASCII case-insensitive).
+pub fn MimeView.matches_bytes(v: MimeView, src: [u8], type_: [u8], subtype: [u8]) -> bool {
+    eq_span_bytes_ignore_ascii_case(src, v.type_span, type_)
+        && eq_span_bytes_ignore_ascii_case(src, v.subtype_span, subtype)
+}
+
+/// Look up parameter `name` (ASCII case-insensitive) on `v` and write its unescaped
+/// value into `out[0..]`, returning `.Some(bytes_written)` or `.None` if absent.
+pub fn MimeView.get_parameter_into(
+    v: MimeView,
+    src: [u8],
+    name: [u8],
+    mut out: [u8],
+) -> Option<u64> fails { BufferTooSmall } {
+    let cur: MimeParamCursor = v.param_cursor()
+    while cur.next(src) is .Some(param) {
+        if eq_span_bytes_ignore_ascii_case(src, param.name, name) {
+            let n: u64 = write_param_value_into(src, param, mut out, 0u64)?
+            return .Some(n)
+        }
+    }
+    .None
+}
+
+/// Serialize `v` directly into `out[0..]` following WHATWG `serialize-a-mime-type`
+/// with zero heap allocations.
+pub fn MimeView.format_into(v: MimeView, src: [u8], mut out: [u8]) -> u64 fails { BufferTooSmall } {
+    let wp: u64 = copy_lower_into(src, v.type_span.start, v.type_span.end, mut out, 0u64)?
+    if wp >= out.len() {
+        fail BufferTooSmall.new(wp + 1u64, out.len())
+    }
+    out[wp] = 0x2Fu8 // '/'
+    wp += 1u64
+    wp = copy_lower_into(src, v.subtype_span.start, v.subtype_span.end, mut out, wp)?
+
+    let cur: MimeParamCursor = v.param_cursor()
+    while cur.next(src) is .Some(param) {
+        if wp >= out.len() {
+            fail BufferTooSmall.new(wp + 1u64, out.len())
+        }
+        out[wp] = 0x3Bu8 // ';'
+        wp += 1u64
+        wp = copy_lower_into(src, param.name.start, param.name.end, mut out, wp)?
+        if wp >= out.len() {
+            fail BufferTooSmall.new(wp + 1u64, out.len())
+        }
+        out[wp] = 0x3Du8 // '='
+        wp += 1u64
+        wp = write_serialized_param_span_into(src, param, mut out, wp)?
+    }
+    wp
+}
+
+/// Write a parameter value serialized per WHATWG rules (quoted with `\"`/`\\` escapes
+/// iff empty or containing non-HTTP-token bytes) into `out[at..]`.
+priv fn write_serialized_param_span_into(
+    src: [u8],
+    param: MimeParamSpan,
+    mut out: [u8],
+    at: u64,
+) -> u64 fails { BufferTooSmall } {
+    // Check whether the unescaped value is non-empty and solely HTTP token bytes
+    let needs_quote: bool = false
+    let unesc_len: u64 = 0u64
+    if !param.is_quoted {
+        unesc_len = param.value_raw.end - param.value_raw.start
+        needs_quote = unesc_len == 0u64 || !only_http_token_bytes(src, param.value_raw.start, param.value_raw.end)
+    } else {
+        let q: u64 = param.value_raw.start
+        let end: u64 = param.value_raw.end
+        while q < end {
+            let ch: u8 = src[q]
+            if ch == 0x5Cu8 {
+                if q + 1u64 < end {
+                    let esc: u8 = src[q + 1u64]
+                    if IS_HTTP_TOKEN[esc.to_u64()] == 0u8 {
+                        needs_quote = true
+                    }
+                    let step: u64 = utf8_step(src, q + 1u64, end)
+                    unesc_len += step
+                    q += 1u64 + step
+                } else {
+                    // Literal '\' is not an HTTP token byte
+                    needs_quote = true
+                    unesc_len += 1u64
+                    q += 1u64
+                }
+            } else {
+                if IS_HTTP_TOKEN[ch.to_u64()] == 0u8 {
+                    needs_quote = true
+                }
+                unesc_len += 1u64
+                q += 1u64
+            }
+        }
+        if unesc_len == 0u64 {
+            needs_quote = true
+        }
+    }
+
+    if !needs_quote {
+        return write_param_value_into(src, param, mut out, at)?
+    }
+
+    let wp: u64 = at
+    let cap: u64 = out.len()
+    if wp >= cap {
+        fail BufferTooSmall.new(wp + 1u64, cap)
+    }
+    out[wp] = 0x22u8 // '"'
+    wp += 1u64
+
+    if !param.is_quoted {
+        let i: u64 = param.value_raw.start
+        while i < param.value_raw.end {
+            let ch: u8 = src[i]
+            if ch == 0x22u8 || ch == 0x5Cu8 {
+                if wp + 2u64 > cap {
+                    fail BufferTooSmall.new(wp + 2u64, cap)
+                }
+                out[wp] = 0x5Cu8
+                out[wp + 1u64] = ch
+                wp += 2u64
+            } else {
+                if wp >= cap {
+                    fail BufferTooSmall.new(wp + 1u64, cap)
+                }
+                out[wp] = ch
+                wp += 1u64
+            }
+            i += 1u64
+        }
+    } else {
+        let q: u64 = param.value_raw.start
+        let end: u64 = param.value_raw.end
+        while q < end {
+            let ch: u8 = src[q]
+            if ch == 0x5Cu8 {
+                if q + 1u64 < end {
+                    let esc: u8 = src[q + 1u64]
+                    if esc == 0x22u8 || esc == 0x5Cu8 {
+                        if wp + 2u64 > cap {
+                            fail BufferTooSmall.new(wp + 2u64, cap)
+                        }
+                        out[wp] = 0x5Cu8
+                        out[wp + 1u64] = esc
+                        wp += 2u64
+                        q += 2u64
+                    } else {
+                        let step: u64 = utf8_step(src, q + 1u64, end)
+                        if wp + step > cap {
+                            fail BufferTooSmall.new(wp + step, cap)
+                        }
+                        let k: u64 = 0u64
+                        while k < step {
+                            out[wp + k] = src[q + 1u64 + k]
+                            k += 1u64
+                        }
+                        wp += step
+                        q += 1u64 + step
+                    }
+                } else {
+                    if wp + 2u64 > cap {
+                        fail BufferTooSmall.new(wp + 2u64, cap)
+                    }
+                    out[wp] = 0x5Cu8
+                    out[wp + 1u64] = 0x5Cu8
+                    wp += 2u64
+                    q += 1u64
+                }
+            } else {
+                if ch == 0x22u8 {
+                    if wp + 2u64 > cap {
+                        fail BufferTooSmall.new(wp + 2u64, cap)
+                    }
+                    out[wp] = 0x5Cu8
+                    out[wp + 1u64] = 0x22u8
+                    wp += 2u64
+                } else {
+                    if wp >= cap {
+                        fail BufferTooSmall.new(wp + 1u64, cap)
+                    }
+                    out[wp] = ch
+                    wp += 1u64
+                }
+                q += 1u64
+            }
+        }
+    }
+
+    if wp >= cap {
+        fail BufferTooSmall.new(wp + 1u64, cap)
+    }
+    out[wp] = 0x22u8 // '"'
+    wp + 1u64
+}
+
+// ---------------------------------------------------------------------------
+// Owned MIME Parsing & Serialization
+// ---------------------------------------------------------------------------
+
+/// Build a lowercased owned ASCII string from `src[start..end]`.
+/// Caller guarantees every byte in `src[start..end]` is ASCII (HTTP token).
+priv fn lower_ascii_str(src: [u8], start: u64, end: u64) -> str {
+    let n: u64 = end - start
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = start
+    while i < end {
+        buf.push_byte(ascii_lower_byte(src[i]))
+        i += 1u64
+    }
+    buf.into_str() ?? ""
+}
+
+/// Build an owned unescaped parameter value string from a validated [[MimeParamSpan]].
+priv fn unescape_param_value_str(src: [u8], param: MimeParamSpan) -> str {
+    let raw_len: u64 = param.value_raw.end - param.value_raw.start
+    if !param.is_quoted {
+        return std.text.from_utf8_slice(src[param.value_raw.start..param.value_raw.end]) ?? ""
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw_len)
+    let q: u64 = param.value_raw.start
+    let end: u64 = param.value_raw.end
+    while q < end {
+        let ch: u8 = src[q]
+        if ch == 0x5Cu8 {
+            if q + 1u64 < end {
+                let step: u64 = utf8_step(src, q + 1u64, end)
+                buf.push_bytes(src[q + 1u64..q + 1u64 + step])
+                q += 1u64 + step
+            } else {
+                buf.push_byte(0x5Cu8)
+                q += 1u64
+            }
+        } else {
+            buf.push_byte(ch)
+            q += 1u64
+        }
+    }
+    buf.into_str() ?? ""
+}
+
+/// Materialize an owned [[Mime]] from a [[MimeView]] and its backing `src` slice.
+pub fn MimeView.to_owned(v: MimeView, src: [u8]) -> Mime {
+    let type_s: str = lower_ascii_str(src, v.type_span.start, v.type_span.end)
+    let sub_s: str = lower_ascii_str(src, v.subtype_span.start, v.subtype_span.end)
+    let params: Vec<MimeParam> = Vec.with_capacity(v.param_count)
+    let cur: MimeParamCursor = v.param_cursor()
+    while cur.next(src) is .Some(param) {
+        let pname: str = lower_ascii_str(src, param.name.start, param.name.end)
+        let pval: str = unescape_param_value_str(src, param)
+        params.push(MimeParam { name: move pname, value: move pval })
+    }
+    Mime {
+        type_: move type_s,
+        subtype: move sub_s,
+        parameters: move params,
+    }
+}
+
+/// Parse an owned [[Mime]] from a UTF-8 byte slice.
+pub fn parse_mime_bytes(input: [u8]) -> Mime fails { MimeParsingError } {
+    let v: MimeView = parse_mime_view(input)?
+    v.to_owned(input)
+}
+
+/// Parse an owned [[Mime]] from a string.
+pub fn parse_mime(s: str) -> Mime fails { MimeParsingError } {
+    parse_mime_bytes(s)?
+}
+
+/// Parse an owned [[Mime]] from a string (associated method matching `FromStr`).
+pub fn Mime.parse(s: str) -> Mime fails { MimeParsingError } {
+    parse_mime_bytes(s)?
+}
+
+/// Parse an owned [[Mime]] from a byte slice.
+pub fn Mime.parse_bytes(b: [u8]) -> Mime fails { MimeParsingError } {
+    parse_mime_bytes(b)?
+}
+
+/// Serialize an owned [[Mime]] into caller buffer `out[0..]` following WHATWG
+/// `serialize-a-mime-type`, returning bytes written.
+pub fn Mime.format_into(m: Mime, mut out: [u8]) -> u64 fails { BufferTooSmall } {
+    let tb: [u8] = m.type_
+    let sb: [u8] = m.subtype
+    let wp: u64 = copy_raw_into(tb, 0u64, tb.len(), mut out, 0u64)?
+    if wp >= out.len() {
+        fail BufferTooSmall.new(wp + 1u64, out.len())
+    }
+    out[wp] = 0x2Fu8
+    wp += 1u64
+    wp = copy_raw_into(sb, 0u64, sb.len(), mut out, wp)?
+
+    let n: u64 = m.parameters.len()
+    let i: u64 = 0u64
+    let cap: u64 = out.len()
+    while i < n {
+        let nb: [u8] = m.parameters[i].name
+        let vb: [u8] = m.parameters[i].value
+        if wp >= cap {
+            fail BufferTooSmall.new(wp + 1u64, cap)
+        }
+        out[wp] = 0x3Bu8
+        wp += 1u64
+        wp = copy_raw_into(nb, 0u64, nb.len(), mut out, wp)?
+        if wp >= cap {
+            fail BufferTooSmall.new(wp + 1u64, cap)
+        }
+        out[wp] = 0x3Du8
+        wp += 1u64
+        if vb.len() > 0u64 && only_http_token_bytes(vb, 0u64, vb.len()) {
+            wp = copy_raw_into(vb, 0u64, vb.len(), mut out, wp)?
+        } else {
+            if wp >= cap {
+                fail BufferTooSmall.new(wp + 1u64, cap)
+            }
+            out[wp] = 0x22u8
+            wp += 1u64
+            let j: u64 = 0u64
+            let vlen: u64 = vb.len()
+            while j < vlen {
+                let ch: u8 = vb[j]
+                if ch == 0x22u8 || ch == 0x5Cu8 {
+                    if wp + 2u64 > cap {
+                        fail BufferTooSmall.new(wp + 2u64, cap)
+                    }
+                    out[wp] = 0x5Cu8
+                    out[wp + 1u64] = ch
+                    wp += 2u64
+                } else {
+                    if wp >= cap {
+                        fail BufferTooSmall.new(wp + 1u64, cap)
+                    }
+                    out[wp] = ch
+                    wp += 1u64
+                }
+                j += 1u64
+            }
+            if wp >= cap {
+                fail BufferTooSmall.new(wp + 1u64, cap)
+            }
+            out[wp] = 0x22u8
+            wp += 1u64
+        }
+        i += 1u64
+    }
+    wp
+}
+
+/// Serialize an owned [[Mime]] to its canonical WHATWG string (matching `Display for Mime`).
+pub fn Mime.to_string(m: Mime) -> str {
+    let tb: [u8] = m.type_
+    let sb: [u8] = m.subtype
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(tb.len() + 1u64 + sb.len() + m.parameters.len() * 16u64)
+    buf.push_bytes(tb)
+    buf.push_byte(0x2Fu8)
+    buf.push_bytes(sb)
+
+    let n: u64 = m.parameters.len()
+    let i: u64 = 0u64
+    while i < n {
+        let nb: [u8] = m.parameters[i].name
+        let vb: [u8] = m.parameters[i].value
+        buf.push_byte(0x3Bu8)
+        buf.push_bytes(nb)
+        buf.push_byte(0x3Du8)
+        if vb.len() > 0u64 && only_http_token_bytes(vb, 0u64, vb.len()) {
+            buf.push_bytes(vb)
+        } else {
+            buf.push_byte(0x22u8)
+            let j: u64 = 0u64
+            let vlen: u64 = vb.len()
+            while j < vlen {
+                let ch: u8 = vb[j]
+                if ch == 0x22u8 || ch == 0x5Cu8 {
+                    buf.push_byte(0x5Cu8)
+                }
+                buf.push_byte(ch)
+                j += 1u64
+            }
+            buf.push_byte(0x22u8)
+        }
+        i += 1u64
+    }
+    buf.into_str() ?? ""
+}

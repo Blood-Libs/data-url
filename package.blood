@@ -1,0 +1,11 @@
+/// Pure Blood zero-allocation WHATWG Fetch Standard `data:` URL processor,
+/// MIME Sniffing parser/serializer, and `forgiving-base64` decoder/encoder
+/// with full semantic parity against `data-url 0.3.2` (`servo/rust-url`).
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "data_url"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}
