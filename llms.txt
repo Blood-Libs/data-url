@@ -1,0 +1,26 @@
+# data-url (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-dep WHATWG Fetch data: URL & forgiving-base64 parser: SIMD AVX2/WASM128 Muła-Lemire base64, 1-pass percent+strip decode, full WPT parity, @budget(max_heap_allocs: 0) & 100% data-url 0.3.2 parity
+
+- Version: v0.1.0
+- Package name: data_url
+- Install: `blood pkg add github:Blood-Libs/data-url@v0.1.0 --name data_url`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Web, HTTP & Email
+- Repository: https://github.com/Blood-Libs/data-url
+- Docs: https://blood-libs.github.io/data-url/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.191 ms vs Rust 0.411 ms (2.15x Rust/Blood)
+- WASM32: Blood 0.244 ms vs Rust 0.574 ms
+- Native ELF: Blood 170.8 KiB vs Rust 316.3 KiB (-46%)
+- Peak RSS: Blood 1892 KiB vs Rust 2424 KiB (-22%)
+
+## Modules (5 source files, 4774 LOC, 27 pub fn)
+- `base64.blood` (596 LOC, 6 pub fn, 1 pub types)
+- `data_url.blood` (989 LOC, 6 pub fn, 0 pub types)
+- `encode.blood` (155 LOC, 7 pub fn, 0 pub types)
+- `mime.blood` (907 LOC, 8 pub fn, 0 pub types)
+- `types.blood` (440 LOC, 0 pub fn, 21 pub types)
